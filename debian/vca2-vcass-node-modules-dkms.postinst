@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+NAME="vca2-vcass-node"
+VERSION="2.3.26+ubuntu24.04.9"
+case "$1" in
+  configure)
+    if command -v dkms >/dev/null 2>&1; then
+      if ! dkms status -m "$NAME" -v "$VERSION" 2>/dev/null | grep -q "^$NAME/$VERSION"; then
+        dkms add -m "$NAME" -v "$VERSION"
+      fi
+      dkms build -m "$NAME" -v "$VERSION"
+      dkms install -m "$NAME" -v "$VERSION" --force
+    fi
+    depmod -a || true
+    if command -v update-initramfs >/dev/null 2>&1; then
+      update-initramfs -u -k all || true
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable vca_agent.service >/dev/null 2>&1 || true
+    ;;
+esac
+exit 0
