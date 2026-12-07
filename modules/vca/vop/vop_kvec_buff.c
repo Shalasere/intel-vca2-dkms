@@ -397,8 +397,11 @@ int vop_kvec_map_buf(
 		kvec_buff->remote_write_kvecs.rings[ring_id].cnt =
 				&hdr->idx[ring_id];
 
-		kvec_buff->remote_write_kvecs.rings[ring_id].last_cnt =
-				*kvec_buff->remote_write_kvecs.rings[ring_id].cnt;
+		/* peer memory: the CPU cannot read it on every host */
+		vdev->hw_ops->read_remote(vdev,
+			kvec_buff->remote_write_kvecs.rings[ring_id].cnt,
+			&kvec_buff->remote_write_kvecs.rings[ring_id].last_cnt,
+			sizeof(kvec_buff->remote_write_kvecs.rings[ring_id].last_cnt));
 
 		kvec_buff->remote_write_kvecs.rings[ring_id].num = num;
 
@@ -413,7 +416,9 @@ int vop_kvec_map_buf(
 	/* used kiovs buffer */
 	spin_lock_init(&kvec_buff->remote_write_kvecs.used_ring.lock);
 	kvec_buff->remote_write_kvecs.used_ring.cnt =  &hdr->used_idx;
-	kvec_buff->remote_write_kvecs.used_ring.last_cnt = *kvec_buff->remote_write_kvecs.used_ring.cnt;
+	vdev->hw_ops->read_remote(vdev, kvec_buff->remote_write_kvecs.used_ring.cnt,
+			&kvec_buff->remote_write_kvecs.used_ring.last_cnt,
+			sizeof(kvec_buff->remote_write_kvecs.used_ring.last_cnt));
 	kvec_buff->remote_write_kvecs.used_ring.num = num;
 	/* right after available kvecs rings is the used kvec ring */
 	kvec_buff->remote_write_kvecs.used_ring.buf = (struct vop_peer_used_kiov*) &hdr->buff[buff_start_offset];
@@ -506,7 +511,12 @@ static void vop_kvec_buff_update_idx(struct vop_dev_common *cdev,
 		}
 	}
 
-	if (last_write) {
+	/*
+	 * Read back to flush the posted write. The value is unused, so skip it
+	 * where CPU reads of the peer never complete (each would stall for a
+	 * completion timeout).
+	 */
+	if (last_write && cdev->vdev->hw_ops->cpu_read_ok(cdev->vdev)) {
 		wmb();
 		ioread16(last_write);
 	}
@@ -740,7 +750,9 @@ void vop_kvec_used(struct buffer_dma_item *item)
 	iowrite16(used_ring->last_cnt, used_ring->cnt);
 	spin_unlock(&used_ring->lock);
 	wmb();
-	ioread16(used_ring->cnt);
+	/* flush read-back only; see vop_kvec_buff_update_idx() */
+	if (item->ring->cdev->vdev->hw_ops->cpu_read_ok(item->ring->cdev->vdev))
+		ioread16(used_ring->cnt);
 }
 
 void vop_kvec_check_cancel(struct vop_dev_common *cdev)

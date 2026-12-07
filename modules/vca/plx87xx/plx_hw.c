@@ -1790,7 +1790,7 @@ ssize_t plx_read_dma_mapped_mem(struct plx_device *xdev,
 	if (!mem)
 		return 0;
 
-	memcpy_fromio(out_buf, mem, size);
+	plx_remote_read(xdev, mem, out_buf, size);
 	out_buf[size] = 0;
 	count = strnlen(out_buf, size);
 
