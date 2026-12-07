@@ -26,6 +26,7 @@
 #include <linux/dmaengine.h>
 #include <linux/delay.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 
 #ifdef TEST_BUILD
 #include "vcablk_test_hw_ops.h"
@@ -121,7 +122,9 @@ struct vcablk_bcknd_disk {
 	wait_queue_head_t   transfer_wq;
 	struct vcablk_ring *transfer_ring;
 
-	spinlock_t send_resp_lock; /* vcablk_bcknd_disk_send_response lock */
+	struct mutex send_resp_lock; /* vcablk_bcknd_disk_send_response lock */
+	__u16 completion_last_add; /* host copy: the backend is the only writer */
+	atomic_t request_pending; /* set by the request doorbell */
 
 	/* Access to front page */
 	int done_db;
@@ -228,18 +231,23 @@ vcablk_bcknd_disk_send_response(struct vcablk_bcknd_disk *bckd,
 	struct vcablk_completion *ack;
 	int sleep_counter = 200; /* Wait 2 seconds */
 	int err = 0;
-	unsigned long lock_flags;
+	__u16 last_used;
 
-	spin_lock_irqsave(&bckd->send_resp_lock, lock_flags);
-	last_add = completion_ring->last_add;
+	/*
+	 * Reading the peer's ring index may sleep (see vcablk_rd()), and this
+	 * function sleeps while the ring is full anyway: a mutex, not a spinlock.
+	 */
+	mutex_lock(&bckd->send_resp_lock);
+	last_add = bckd->completion_last_add;
 
-	while (VCA_RB_BUFF_FULL(last_add, completion_ring->last_used,
+	while (VCA_RB_BUFF_FULL(last_add,
+			(last_used = vcablk_rd(bckd->bdev, &completion_ring->last_used)),
 			bckd->completion_ring_num_elems)) {
 		if (--sleep_counter <= 0) {
 			printk(KERN_ERR "%s: ERROR Timeout Ack ring full! cookie %u, ret %i "
 					"num_elems %u completion_ring->last_add %u last_use %u last_add %u\n",
-					__func__, cookie, ret, bckd->completion_ring_num_elems, completion_ring->last_add,
-					completion_ring->last_used, last_add);
+					__func__, cookie, ret, bckd->completion_ring_num_elems, last_add,
+					last_used, last_add);
 			err = -EIO;
 			goto exit;
 		}
@@ -255,13 +263,14 @@ vcablk_bcknd_disk_send_response(struct vcablk_bcknd_disk *bckd,
 	wmb();
 	last_add = VCA_RB_COUNTER_ADD(last_add, 1, bckd->completion_ring_num_elems);
 	iowrite16(last_add, &completion_ring->last_add);
+	bckd->completion_last_add = last_add;
 	wmb();
 
 	/* Send IRQ done */
 	bckd->hw_ops->send_intr(bckd->bdev->mdev.parent, bckd->done_db);
 
 exit:
-	spin_unlock_irqrestore(&bckd->send_resp_lock, lock_flags);
+	mutex_unlock(&bckd->send_resp_lock);
 	return err;
 }
 
@@ -734,11 +743,10 @@ send_response:
  * RETURN: Number of elements in request, if not request then return 0*/
 static __u16
 vcablk_bcknd_disk_get_next_request(struct vcablk_bcknd_disk *bckd,
-		struct vcablk_request *request_buff)
+		struct vcablk_request *request_buff, __u16 last_add)
 {
 	struct vcablk_ring *ring_req = bckd->request_ring;
 	__u16 size = 0;
-	__u16 last_add = ring_req->last_add;
 	__u16 last_used = bckd->request_last_used;
 	__u16 cookie = 0;
 
@@ -749,7 +757,8 @@ vcablk_bcknd_disk_get_next_request(struct vcablk_bcknd_disk *bckd,
 			/* Copy remote request to local buffer. */
 			struct vcablk_request *request_remote = VCABLK_RB_GET_REQUEST(last_used, bckd->request_ring_nums, ring_req->elems);
 			struct vcablk_request *request_local = request_buff + size;
-			memcpy_fromio(request_local, request_remote, sizeof(struct vcablk_request));
+			bckd->hw_ops->read_remote(bckd->bdev->mdev.parent, request_remote,
+					request_local, sizeof(struct vcablk_request));
 			rmb();
 
 			if (!cookie) {
@@ -789,9 +798,14 @@ vcablk_bcknd_disk_make_request_thread(void *data)
 	pr_debug("%s: Thread start dev_id %i\n", __func__, bckd->bcknd_id);
 
 	while (!kthread_should_stop()) {
-		wait_event_interruptible(bckd->request_wq,
-				ring_req->last_add != bckd->request_last_used ||
-				kthread_should_stop());
+		/*
+		 * The ring index is in peer memory and reading it may sleep, so
+		 * it cannot be the wait condition: wait for the doorbell, and
+		 * look once a second in case one was missed.
+		 */
+		wait_event_interruptible_timeout(bckd->request_wq,
+				atomic_xchg(&bckd->request_pending, 0) ||
+				kthread_should_stop(), HZ);
 
 		if (bckd->state != DISK_STATE_OPEN || kthread_should_stop()) {
 			pr_debug("%s: Thread start dev_id %i "
@@ -804,9 +818,10 @@ vcablk_bcknd_disk_make_request_thread(void *data)
 		 * to not stack on queue.Can not pool on ring_req->last_add and finish
 		 * all incoming requests, to avoid OS report: lock CPU.
 		 * */
-		last_add = ring_req->last_add;
+		last_add = vcablk_rd(bckd->bdev, &ring_req->last_add);
 		while (last_add != bckd->request_last_used && !kthread_should_stop()) {
-			request_size = vcablk_bcknd_disk_get_next_request(bckd, request_buff);
+			request_size = vcablk_bcknd_disk_get_next_request(bckd,
+					request_buff, last_add);
 			if (request_size)
 				vcablk_bcknd_disk_request(bckd, request_buff, request_size);
 		}
@@ -826,6 +841,7 @@ vcablk_bcknd_disk_request_irq(int irq, void *data)
 
 	if (bckd) {
 		if (bckd->state == DISK_STATE_OPEN) {
+			atomic_set(&bckd->request_pending, 1);
 			wake_up(&bckd->request_wq);
 		} else {
 			pr_err("%s: Ignore Request IRQ %i dev not ready\n",
@@ -1053,7 +1069,7 @@ vcablk_bcknd_disk_create(struct vcablk_bcknd_dev *bdev,
 	init_waitqueue_head(&bckd->request_wq);
 	init_waitqueue_head(&bckd->probe_queue);
 	init_waitqueue_head(&bckd->threads_exit_wq);
-	spin_lock_init(&bckd->send_resp_lock);
+	mutex_init(&bckd->send_resp_lock);
 
 	return bckd;
 
@@ -1150,20 +1166,27 @@ vcablk_bcknd_disk_start(struct vcablk_bcknd_disk *bckd, int done_db,
 		goto err;
 	}
 
-	if (!is_power_of_2(bckd->request_ring->num_elems)
-			|| !is_power_of_2(bckd->completion_ring->num_elems)) {
+	bckd->request_ring_nums = vcablk_rd(bckd->bdev,
+			&bckd->request_ring->num_elems);
+	bckd->completion_ring_num_elems = vcablk_rd(bckd->bdev,
+			&bckd->completion_ring->num_elems);
+	if (!is_power_of_2(bckd->request_ring_nums)
+			|| !is_power_of_2(bckd->completion_ring_num_elems)) {
 			pr_err("%s: Rings request and ack size need be power of 2 "
 					"ring_request_num %u completion_ring_num %u\n",
-					__func__, bckd->request_ring->num_elems,
-					bckd->completion_ring->num_elems);
+					__func__, bckd->request_ring_nums,
+					bckd->completion_ring_num_elems);
 		err = -EIO;
 		goto err;
 	}
 
-	bckd->request_ring_nums = bckd->request_ring->num_elems;
-	bckd->completion_ring_num_elems = bckd->completion_ring->num_elems;
 	bckd->done_db = done_db;
-	bckd->request_last_used = bckd->request_ring->last_used;
+	bckd->request_last_used = vcablk_rd(bckd->bdev,
+			&bckd->request_ring->last_used);
+	bckd->completion_last_add = vcablk_rd(bckd->bdev,
+			&bckd->completion_ring->last_add);
+	/* requests queued before the doorbell is registered */
+	atomic_set(&bckd->request_pending, 1);
 
 	pr_debug( "%s: Register on db %i blockdev %i\n", __func__,
 			bckd->request_db, bckd->bcknd_id);
