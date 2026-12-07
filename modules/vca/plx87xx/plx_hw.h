@@ -238,6 +238,13 @@ void plx_a_lut_peer_enable(struct plx_device *xdev);
 void __iomem * plx_ioremap(struct plx_device *xdev, dma_addr_t pa, size_t len);
 void plx_iounmap(struct plx_device *xdev, void __iomem *va);
 
+enum { PLX_REMOTE_UNKNOWN = 0, PLX_REMOTE_CPU, PLX_REMOTE_DMA };
+void plx_remote_init(struct plx_device *xdev);
+void plx_remote_exit(struct plx_device *xdev);
+int plx_remote_read(struct plx_device *xdev, const void __iomem *va,
+		    void *dst, size_t len);
+bool plx_remote_cpu_read_ok(struct plx_device *xdev);
+
 u32 plx_link_width(struct plx_device *xdev);
 u32 plx_link_status(struct plx_device *xdev);
 

@@ -1009,6 +1009,7 @@ static int plx_probe(struct pci_dev *pdev,
 		dev_info(&pdev->dev, "plx_request_dma_chan failed rc %d\n", rc);
 		goto cleanup_debug_dir;
 	}
+	plx_remote_init(xdev);
 
 	if (xdev->card_type & VCA_PRODUCTION) {
 		if (!xdev->link_side) {
@@ -1073,6 +1074,7 @@ blockio_dev_page_dealloc:
 lbp_deinit:
 	plx_try_deinit_lbp(xdev);
 dma_remove:
+	plx_remote_exit(xdev);
 	plx_free_dma_chan(xdev);
 cleanup_debug_dir:
 	plx_delete_debug_dir(xdev);
@@ -1124,6 +1126,7 @@ static void plx_remove(struct pci_dev *pdev)
 	plx_hw_deinit(xdev);
 
 	plx_mmio_write(&xdev->mmio, 0, xdev->reg_base + PLX_A_LUT_CONTROL);
+	plx_remote_exit(xdev);
 	plx_free_dma_chan(xdev);
 	plx_delete_debug_dir(xdev);
 	if (!xdev->link_side)

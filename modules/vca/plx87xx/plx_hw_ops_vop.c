@@ -77,6 +77,17 @@ static void __plx_send_intr(struct vop_device *vpdev, int db)
 	plx_send_intr(xdev, db);
 }
 
+static int __plx_read_remote(struct vop_device *vpdev,
+			     const void __iomem *va, void *dst, size_t len)
+{
+	return plx_remote_read(vpdev_to_xdev(vpdev), va, dst, len);
+}
+
+static bool __plx_cpu_read_ok(struct vop_device *vpdev)
+{
+	return plx_remote_cpu_read_ok(vpdev_to_xdev(vpdev));
+}
+
 static void __iomem *__plx_ioremap(struct vop_device *vpdev,
 				   dma_addr_t pa, size_t len)
 {
@@ -123,6 +134,8 @@ struct vop_hw_ops vop_hw_ops = {
 	.get_dp = __plx_get_dp,
 	.send_intr = __plx_send_intr,
 	.ioremap = __plx_ioremap,
+	.read_remote = __plx_read_remote,
+	.cpu_read_ok = __plx_cpu_read_ok,
 	.iounmap = __plx_iounmap,
 	.set_net_dev_state = __plx_set_net_dev_state,
 	.get_card_and_cpu_id =  _plx_vop_get_card_and_cpu_id,

@@ -25,6 +25,7 @@
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/miscdevice.h>
+#include <linux/delay.h>
 
 
 #ifdef TEST_BUILD
@@ -64,6 +65,27 @@ static const struct file_operations bcknd_ctl_fops = {
 	.llseek		= noop_llseek,
 };
 
+/*
+ * Wait for the frontend to acknowledge a command. The ack lives in peer
+ * memory and reading it may sleep, so it is polled instead of being used as
+ * a wait_event() condition.
+ */
+static bool
+vcablk_bcknd_wait_ack(struct vcablk_bcknd_dev *bdev,
+		struct vcablk_device_ctrl *devp)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(TIMEOUT_CLOSE_MS);
+
+	do {
+		if (vcablk_rd(bdev, &devp->response.command_ack))
+			return true;
+		if (msleep_interruptible(20))
+			break;
+	} while (time_before(jiffies, end));
+
+	return vcablk_rd(bdev, &devp->response.command_ack) != 0;
+}
+
 static int
 vcablk_bcknd_try_stop_frontend(struct vcablk_bcknd_dev * bdev, int disk_id, bool force)
 {
@@ -82,29 +104,26 @@ vcablk_bcknd_try_stop_frontend(struct vcablk_bcknd_dev * bdev, int disk_id, bool
 		if (bdev->dev_pages_remapped) {
 			struct vcablk_device_ctrl *devp =
 					&bdev->dev_pages_remapped->devs[disk_id];
-			if (bdev->dev_pages_remapped->devs[disk_id].command)
+			u8 cmd = vcablk_rd(bdev, &devp->command);
+
+			if (cmd)
 				pr_warn("%s %s: TASK %u IN PROGRESS DISK_ID %i!!!\n",
-						__func__, bdev->dev_name,
-						bdev->dev_pages_remapped->devs[disk_id].command,
-						disk_id);
+						__func__, bdev->dev_name, cmd, disk_id);
 
 			devp->response.status = 0;
 			wmb();
 			devp->command = force?CMD_STOP_FORCE:CMD_STOP_NORMAL;
 			wmb();
 			bdev->hw_ops->send_intr(bdev->mdev.parent,
-					bdev->dev_pages_remapped->notify_frontend_db);
+					vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
 
 			/* Wait for answer frontend stop. */
-			if (!wait_event_interruptible_timeout(
-					*vcablk_bcknd_disk_get_probe_queue(bckd),
-					devp->response.command_ack,
-					msecs_to_jiffies(TIMEOUT_CLOSE_MS))) {
+			if (!vcablk_bcknd_wait_ack(bdev, devp)) {
 				pr_err("%s %s: Wait queue TIMEOUT DISK_ID %i!!!\n",
 						__func__, bdev->dev_name, disk_id);
 				err = -ENODEV;
 			} else {
-				err = devp->response.status,
+				err = vcablk_rd(bdev, &devp->response.status),
 				devp->response.command_ack = 0;
 			}
 
@@ -139,10 +158,11 @@ vcablk_bcknd_try_destroy_frontend(struct vcablk_bcknd_dev * bdev, int disk_id)
 	/* Try stop frontend */
 	if (bdev->dev_pages_remapped) {
 		struct vcablk_device_ctrl *devp = &bdev->dev_pages_remapped->devs[disk_id];
-		if (bdev->dev_pages_remapped->devs[disk_id].command)
-			pr_warn("%s %s: TASK %u IN PROGRESS DISK_ID %i!!!\n", __func__,
-					bdev->dev_name,
-					bdev->dev_pages_remapped->devs[disk_id].command, disk_id);
+		u8 cmd = vcablk_rd(bdev, &devp->command);
+
+		if (cmd)
+			pr_warn("%s %s: TASK %u IN PROGRESS DISK_ID %i!!!\n",
+					__func__, bdev->dev_name, cmd, disk_id);
 
 		pr_debug("%s %s %i\n", __func__, bdev->dev_name,__LINE__);
 		devp->response.status = 0;
@@ -151,18 +171,15 @@ vcablk_bcknd_try_destroy_frontend(struct vcablk_bcknd_dev * bdev, int disk_id)
 		devp->command = CMD_DESTROY;
 		wmb();
 		bdev->hw_ops->send_intr(bdev->mdev.parent,
-				bdev->dev_pages_remapped->notify_frontend_db);
+				vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
 		pr_debug("%s %i %s\n", __func__, __LINE__, bdev->dev_name);
 		/* STOP ALL QUEUE */
-		if (!wait_event_interruptible_timeout(
-				*vcablk_bcknd_disk_get_probe_queue(bckd),
-				devp->response.command_ack,
-				msecs_to_jiffies(TIMEOUT_CLOSE_MS))) {
+		if (!vcablk_bcknd_wait_ack(bdev, devp)) {
 			pr_err("%s %s: Wait queue TIMEOUT DISK_ID %i!!!\n",
 					__func__, bdev->dev_name, disk_id);
 			err = -ENODEV;
 		} else {
-			err = devp->response.status,
+			err = vcablk_rd(bdev, &devp->response.status),
 			devp->response.command_ack = 0;
 		}
 
@@ -270,7 +287,7 @@ vcablk_bcknd_create(struct vcablk_bcknd_dev *bdev,
 		}
 		wmb();
 		bdev->hw_ops->send_intr(bdev->mdev.parent,
-				bdev->dev_pages_remapped->notify_frontend_db);
+				vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
 	} else {
 		pr_err("%s %s: Wait for dev_page!!!\n", __func__, bdev->dev_name);
 	}
@@ -294,16 +311,19 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 		vcablk_bcknd_set_dev_page(bdev, 0);
 		dev_pages = NULL;
 	} else if (dev_pages) {
-		if (dev_pages->version_frontend != VCA_BLK_VERSION ||
-			dev_pages->valid_magic_bcknd != VCA_BLK_BCKND_MAGIC ) {
+		if (vcablk_rd(bdev, &dev_pages->version_frontend) != VCA_BLK_VERSION ||
+			vcablk_rd(bdev, &dev_pages->valid_magic_bcknd) != VCA_BLK_BCKND_MAGIC ) {
 			pr_err("%s %s: Dev page: INVALID 0x%p\n", __func__, bdev->dev_name, dev_pages);
 			vcablk_bcknd_set_dev_page(bdev, 0);
 			dev_pages = NULL;
 			bdev->hw_ops->get_dp_addr(bdev->mdev.parent, true);
 		} else {
+			u32 flags = vcablk_rd(bdev, &dev_pages->flags_events);
+			int destroy;
 
-			if (dev_pages->flags_events & VCA_FLAG_EVENTS_FRONTEND_DUMP_START) {
-				dev_pages->flags_events &= ~(VCA_FLAG_EVENTS_FRONTEND_DUMP_START);
+			if (flags & VCA_FLAG_EVENTS_FRONTEND_DUMP_START) {
+				flags &= ~(VCA_FLAG_EVENTS_FRONTEND_DUMP_START);
+				dev_pages->flags_events = flags;
 				pr_err("%s %s: Detect CRASH DUMP for \"%s\" start...\n", __func__,
 						bdev->dev_name, bdev->frontend_name);
 				/* Stop network communications! to protect dma_hang after reset node */
@@ -312,16 +332,18 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 				}
 			}
 
-			if (dev_pages->flags_events & VCA_FLAG_EVENTS_FRONTEND_DUMP_END) {
-				dev_pages->flags_events &= ~(VCA_FLAG_EVENTS_FRONTEND_DUMP_END);
+			if (flags & VCA_FLAG_EVENTS_FRONTEND_DUMP_END) {
+				flags &= ~(VCA_FLAG_EVENTS_FRONTEND_DUMP_END);
+				dev_pages->flags_events = flags;
 				pr_err("%s %s: Detect CRASH DUMP for \"%s\" end [OK]\n", __func__,
 						bdev->dev_name, bdev->frontend_name);
 			}
 
-			if (dev_pages->destroy_devpage == DESTROY_DEV_PAGE_INIT) {
-				int ack_db = dev_pages->notify_frontend_db;
+			destroy = vcablk_rd(bdev, &dev_pages->destroy_devpage);
+			if (destroy == DESTROY_DEV_PAGE_INIT) {
+				int ack_db = vcablk_rd(bdev, &dev_pages->notify_frontend_db);
 				pr_info("%s %s: Dev page -> DESTROY DEVPAGE=%d\n", __func__, bdev->dev_name,
-						dev_pages->destroy_devpage);
+						destroy);
 				dev_pages->destroy_devpage = DESTROY_DEV_PAGE_END;
 				vcablk_bcknd_set_dev_page(bdev, 0);
 				dev_pages = NULL;
@@ -347,7 +369,7 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 		return;
 	}
 
-	num_devices = dev_pages->num_devices;
+	num_devices = vcablk_rd(bdev, &dev_pages->num_devices);
 	if (num_devices > vcablk_bcknd_max_dev) {
 		pr_warn("%s %s: Dev page 0x%p, num of devices %u more that maximum %u\n"
 				, __func__, bdev->dev_name, dev_pages, num_devices, vcablk_bcknd_max_dev);
@@ -357,29 +379,34 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 	for (dev_id=0; dev_id < num_devices; ++dev_id) {
 		struct vcablk_device_response *response =
 				&dev_pages->devs[dev_id].response;
+		/* local snapshot; writes still go through "response" */
+		struct vcablk_device_response resp;
 
-		if (response->command_ack) {
-			int err = response->status;
+		bdev->hw_ops->read_remote(bdev->mdev.parent, response, &resp,
+				sizeof(resp));
+
+		if (resp.command_ack) {
+			int err = resp.status;
 
 			if (err) {
 				pr_err("%s %s: Probe ACK dev_id %i task %u err %i\n",
-						__func__, bdev->dev_name, dev_id, response->command_ack, err);
+						__func__, bdev->dev_name, dev_id, resp.command_ack, err);
 			} else {
 				pr_debug("%s %s: Probe ACK dev_id %i task %u err %i\n",
-						__func__, bdev->dev_name, dev_id, response->command_ack, err);
+						__func__, bdev->dev_name, dev_id, resp.command_ack, err);
 			}
 
 			if (bdev->device_array[dev_id]) {
 				struct vcablk_bcknd_disk *bckd= bdev->device_array[dev_id];
 
-				switch (response->command_ack) {
+				switch (resp.command_ack) {
 				case CMD_CREATE:
 					response->command_ack = 0;
 
 					if (!err)
-						err = vcablk_bcknd_disk_start(bckd, response->done_db,
-							response->request_ring, response->request_ring_size,
-							response->completion_ring, response->completion_ring_size);
+						err = vcablk_bcknd_disk_start(bckd, resp.done_db,
+							resp.request_ring, resp.request_ring_size,
+							resp.completion_ring, resp.completion_ring_size);
 
 					if (!err) {
 						/* Backend have to be ready, and can not wait on
@@ -388,7 +415,7 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 						dev_pages->devs[dev_id].command = CMD_RUN;
 						wmb();
 						bdev->hw_ops->send_intr(bdev->mdev.parent,
-								bdev->dev_pages_remapped->notify_frontend_db);
+								vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
 					} else {
 						pr_err("%s %s: Can not create frontend device, "
 								"err: %i\n", __func__, bdev->dev_name, err);
@@ -436,6 +463,7 @@ int vcablk_bcknd_add_to_devpage(struct vcablk_bcknd_dev *bdev,
 		struct vcablk_dev_page *dev_page, struct vcablk_bcknd_disk *bckd)
 {
 	int disk_id;
+	u8 cmd;
 
 	if (!dev_page) {
 		pr_err("%s %s: Wait for dev_page!!!\n", __func__, bdev->dev_name);
@@ -448,14 +476,15 @@ int vcablk_bcknd_add_to_devpage(struct vcablk_bcknd_dev *bdev,
 	disk_id = vcablk_bcknd_disk_get_id(bckd);
 	pr_debug("%s %s: disk id %i!!!\n", __func__, bdev->dev_name, disk_id);
 
-	if (disk_id >= dev_page->num_devices) {
+	if (disk_id >= vcablk_rd(bdev, &dev_page->num_devices)) {
 		pr_err("%s %s: Can not create frontend device\n", __func__, bdev->dev_name);
 		return -ENOSPC;
 	}
 
-	if (dev_page->devs[disk_id].command)
+	cmd = vcablk_rd(bdev, &dev_page->devs[disk_id].command);
+	if (cmd)
 		pr_warn("%s %s: TASK %u IN PROGRESS DISK_ID %i!!!\n", __func__, bdev->dev_name,
-				dev_page->devs[disk_id].command, disk_id);
+				cmd, disk_id);
 
 	if (!bckd) {
 		pr_err("%s %s: Backend device not exist %i device\n",
@@ -646,7 +675,8 @@ vcablk_bcknd_open_dev_page(struct vcablk_bcknd_dev * bdev,
 {
 	struct vcablk_dev_page dev_pages_cpy;
 	void *remmap;
-	static struct vcablk_dev_page *dev_page_map;
+	struct vcablk_dev_page *dev_page_map;
+	u32 num_devices;
 	int i;
 
 	pr_debug("%s %s: open 0x%llx\n", __func__, bdev->dev_name, dev_pages_phy);
@@ -659,7 +689,11 @@ vcablk_bcknd_open_dev_page(struct vcablk_bcknd_dev * bdev,
 				__func__, bdev->dev_name, dev_pages_phy);
 		return NULL;
 	}
-	memcpy_fromio(&dev_pages_cpy, remmap, sizeof(dev_pages_cpy));
+	if (bdev->hw_ops->read_remote(bdev->mdev.parent, remmap, &dev_pages_cpy,
+			sizeof(dev_pages_cpy))) {
+		bdev->hw_ops->iounmap(bdev->mdev.parent, remmap);
+		return NULL;
+	}
 	bdev->hw_ops->iounmap(bdev->mdev.parent, remmap);
 	remmap = NULL;
 
@@ -701,12 +735,14 @@ vcablk_bcknd_open_dev_page(struct vcablk_bcknd_dev * bdev,
 		return NULL;
 	}
 
-	if (dev_page_map->num_devices >= vcablk_bcknd_max_dev) {
-		dev_page_map->num_devices = vcablk_bcknd_max_dev;
+	num_devices = dev_pages_cpy.num_devices;
+	if (num_devices >= vcablk_bcknd_max_dev) {
+		num_devices = vcablk_bcknd_max_dev;
+		dev_page_map->num_devices = num_devices;
 	} else {
 		pr_debug("%s %s: devPage too small, reduce max blok devices from "
 				"%i to %u addr 0x%llx\n", __func__, bdev->dev_name, vcablk_bcknd_max_dev,
-				dev_page_map->num_devices, dev_pages_phy);
+				num_devices, dev_pages_phy);
 	}
 
 	dev_page_map->notify_backend_db = bdev->ftb_db;
@@ -715,14 +751,14 @@ vcablk_bcknd_open_dev_page(struct vcablk_bcknd_dev * bdev,
 	wmb();
 
 	/* Copy frontend name */
-	strncpy(frontend_name, dev_page_map->name, VCA_FRONTEND_NAME_SIZE);
+	memcpy(frontend_name, dev_pages_cpy.name, VCA_FRONTEND_NAME_SIZE);
 	frontend_name[VCA_FRONTEND_NAME_SIZE - 1] = '\0';
 
 	pr_info("%s %s: Open dev_page 0x%llx, for \"%s\".\n",
 			__func__, bdev->dev_name, dev_pages_phy, frontend_name);
 
 	/* Add waiting devices */
-	for (i = 0; i < dev_page_map->num_devices; ++i) {
+	for (i = 0; i < num_devices; ++i) {
 		if (bdev->device_array[i] &&
 			vcablk_bcknd_disk_get_state(bdev->device_array[i]) == DISK_STATE_CREATE) {
 			vcablk_bcknd_add_to_devpage(bdev, dev_page_map, bdev->device_array[i]);
@@ -745,7 +781,7 @@ static void vcablk_bcknd_set_dev_page(struct vcablk_bcknd_dev * bdev,
 
 	if (bdev->dev_pages_remapped) {
 		if (dev_pages_phy == bdev->dp_addr &&
-		    bdev->dev_pages_remapped->reinit_dev_page == 0) {
+		    vcablk_rd(bdev, &bdev->dev_pages_remapped->reinit_dev_page) == 0) {
 			pr_debug("%s %s: dp not changed \n", __func__, bdev->dev_name);
 			return ;
 		}
@@ -758,7 +794,7 @@ static void vcablk_bcknd_set_dev_page(struct vcablk_bcknd_dev * bdev,
 	if (bdev->dev_pages_remapped) {
 		bdev->dp_addr = dev_pages_phy;
 		bdev->hw_ops->send_intr(bdev->mdev.parent,
-			bdev->dev_pages_remapped->notify_frontend_db);
+			vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
 	}
 }
 

@@ -112,6 +112,7 @@ endif
 plx87xx-objs :=
 plx87xx-objs += vca/plx87xx/plx_main.o
 plx87xx-objs += vca/plx87xx/plx_boot.o
+plx87xx-objs += vca/plx87xx/plx_remote.o
 plx87xx-objs += vca/plx87xx/plx_hw.o
 plx87xx-objs += vca/plx87xx/plx_debugfs.o
 plx87xx-objs += vca/plx87xx/plx_procfs.o

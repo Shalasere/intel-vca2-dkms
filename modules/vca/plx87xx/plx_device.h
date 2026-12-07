@@ -130,6 +130,11 @@ struct plx_device {
 	u32 intr_reg_base;
 	u32 peer_intr_reg_base;
 	struct dma_chan *dma_ch;
+	/* peer-memory reads, see plx_remote.c */
+	struct mutex remote_lock;
+	void *remote_buf;
+	dma_addr_t remote_buf_da;
+	int remote_mode;
 	struct vop_device *vpdev;
 	struct vca_csm_device *vca_csm_dev;
 	struct vca_mgr_device *vca_mgr_dev;

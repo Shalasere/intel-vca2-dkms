@@ -56,6 +56,16 @@ struct vcablk_bcknd_dev
 	struct dma_chan *dma_ch;
 };
 
+/*
+ * Read one field of frontend (peer) memory. The CPU cannot read the peer on
+ * every host, so all reads go through hw_ops->read_remote(), which may sleep.
+ */
+#define vcablk_rd(bdev, ptr) ({						\
+	typeof(*(ptr)) __v;						\
+	(bdev)->hw_ops->read_remote((bdev)->mdev.parent, (ptr), &__v,	\
+				    sizeof(__v));			\
+	__v; })
+
 /* backend API for lower layer (PCI or local communication) */
 int vcablk_bcknd_register_f2b_callback(struct vcablk_bcknd_dev *bdev);
 void vcablk_bcknd_unregister_f2b_callback(struct vcablk_bcknd_dev *bdev);

@@ -46,6 +46,11 @@ struct plx_blockio_hw_ops {
 	u64 (*get_dp_addr)(struct device *dev, bool reset);
 	u32 (*get_f2b_db)(struct device *dev);
 	dma_addr_t (*bar_va_to_pa)(struct device *dev, void __iomem *va);
+	/* copy peer memory mapped by ioremap(); process context only */
+	int (*read_remote)(struct device *dev, const void __iomem *va,
+			void *dst, size_t len);
+	/* false: a CPU read of peer memory would never complete */
+	bool (*cpu_read_ok)(struct device *dev);
 	void (*stop_network_traffic)(struct device *dev);
 };
 

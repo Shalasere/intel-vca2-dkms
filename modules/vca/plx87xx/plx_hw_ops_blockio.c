@@ -123,6 +123,17 @@ static bool __is_link_side(struct device *dev)
 	return xdev->link_side;
 }
 
+static int __plx_read_remote(struct device *dev, const void __iomem *va,
+			     void *dst, size_t len)
+{
+	return plx_remote_read(dev_to_xdev(dev), va, dst, len);
+}
+
+static bool __plx_cpu_read_ok(struct device *dev)
+{
+	return plx_remote_cpu_read_ok(dev_to_xdev(dev));
+}
+
 static int __set_dp_addr(struct device *dev)
 {
 	struct plx_device *xdev = dev_to_xdev(dev);
@@ -180,6 +191,8 @@ struct plx_blockio_hw_ops blockio_hw_ops  = {
 	.get_dp = __plx_get_dp,
 	.send_intr = __plx_send_intr,
 	.ioremap = __plx_ioremap,
+	.read_remote = __plx_read_remote,
+	.cpu_read_ok = __plx_cpu_read_ok,
 	.iounmap = __plx_iounmap,
 	.set_net_dev_state = __plx_set_net_dev_state,
 	.get_card_and_cpu_id =  _plx_vop_get_card_and_cpu_id,

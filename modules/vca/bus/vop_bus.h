@@ -113,6 +113,11 @@ struct vop_hw_ops {
 	void (*get_card_and_cpu_id)(struct vop_device *vdev,
 		u8 *out_card_id, u8 *out_cpu_id);
 	bool (*is_link_side)(struct vop_device *vdev);
+	/* copy peer memory mapped by ioremap(); process context only */
+	int (*read_remote)(struct vop_device *vpdev, const void __iomem *va,
+			void *dst, size_t len);
+	/* false: a CPU read of peer memory would never complete */
+	bool (*cpu_read_ok)(struct vop_device *vpdev);
 };
 
 struct vop_device *
