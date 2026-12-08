@@ -835,8 +835,6 @@ void vcablk_bcknd_unregister_f2b_callback(struct vcablk_bcknd_dev * bdev)
 {
 	pr_debug("%s %s %i\n", __func__, bdev->dev_name,__LINE__);
 
-	vcablk_bcknd_set_dev_page(bdev, 0);
-
 	mutex_lock(&bdev->lock);
 	if (bdev->ftb_db >= 0) {
 		bdev->hw_ops->free_irq(bdev->mdev.parent, bdev->ftb_db_cookie, bdev);
@@ -844,6 +842,14 @@ void vcablk_bcknd_unregister_f2b_callback(struct vcablk_bcknd_dev * bdev)
 		bdev->ftb_db_cookie = NULL;
 	}
 	mutex_unlock(&bdev->lock);
+
+	/*
+	 * No new work can be queued now. Wait for a queued one before closing
+	 * the dev page: it takes no lock, walks device_array and can re-open
+	 * the dev page. Outside bdev->lock, which the work does not take.
+	 */
+	flush_work(&bdev->work_ftb);
+	vcablk_bcknd_set_dev_page(bdev, 0);
 }
 
 int vcablk_bcknd_register_f2b_callback(struct vcablk_bcknd_dev * bdev)
@@ -884,10 +890,12 @@ static void vcablk_bcknd_clean(struct vcablk_bcknd_dev * bdev)
 
 	if (bdev->device_array) {
 		int i;
+		/* waits for an ioctl in flight, which may be creating a disk */
+		mutex_lock(&bdev->lock);
 		for (i = 0; i < vcablk_bcknd_max_dev; i++)
 			vcablk_bcknd_destroy(bdev, i, true);
+		mutex_unlock(&bdev->lock);
 
-		flush_work(&bdev->work_ftb);
 		kfree(bdev->device_array);
 		bdev->device_array = NULL;
 	}
@@ -968,9 +976,9 @@ void vcablk_bcknd_unregister(struct miscdevice* md)
 	struct vcablk_bcknd_dev *bdev =
 			container_of(md, struct vcablk_bcknd_dev, mdev);
 	pr_info("%s %s\n", __func__, bdev->dev_name);
-	vcablk_bcknd_set_dev_page(bdev, 0);
-	vcablk_bcknd_clean(bdev);
+	/* no new opens; clean() frees the IRQ, flushes the work, closes the dev page */
 	misc_deregister(&bdev->mdev);
+	vcablk_bcknd_clean(bdev);
 	kfree(bdev);
 }
 
