@@ -56,6 +56,12 @@ struct vca_mgr_device {
 	struct completion cpu_threads_compl;
 	struct completion wait_start_compl;
 	struct mutex ioctrl_mutex;
+
+	/* vca_mgr driver: power/reset/SMB ioctl threads still running */
+	atomic_t threads;
+	wait_queue_head_t threads_wq;
+	/* vca_mgr driver: remove has started, ioctls fail with -ENODEV */
+	bool dying;
 };
 
 /**

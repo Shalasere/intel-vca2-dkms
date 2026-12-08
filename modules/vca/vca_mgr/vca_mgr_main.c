@@ -75,6 +75,34 @@ static int ioctl_thread( void * argp)
 	}
 	kfree(d);
 
+	/* see vca_mgr_run_thread(); vca_dev stays valid until put_device */
+	if (atomic_dec_and_test(&vca_dev->threads))
+		wake_up(&vca_dev->threads_wq);
+	put_device(&vca_dev->dev);
+	module_put_and_kthread_exit(0);
+}
+
+/*
+ * vca_mgr_run_thread - start ioctl_thread for @td. The thread is counted
+ * (remove waits for it) and holds a reference on the device and on this
+ * module, so neither its data nor its code can go away under it.
+ */
+static int vca_mgr_run_thread(struct vca_mgr_device *vca_dev,
+	struct ioctl_thread_data *td, const char *name)
+{
+	struct task_struct *task;
+
+	get_device(&vca_dev->dev);
+	atomic_inc(&vca_dev->threads);
+	__module_get(THIS_MODULE);
+	task = kthread_run(ioctl_thread, td, "%s", name);
+	if (IS_ERR(task)) {
+		module_put(THIS_MODULE);
+		if (atomic_dec_and_test(&vca_dev->threads))
+			wake_up(&vca_dev->threads_wq);
+		put_device(&vca_dev->dev);
+		return PTR_ERR(task);
+	}
 	return 0;
 }
 
@@ -89,6 +117,11 @@ static long vca_mgr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	int rc = 0;
 
 	mutex_lock(&vca_dev->ioctrl_mutex);
+
+	if (vca_dev->dying) {
+		rc = -ENODEV;
+		goto finish;
+	}
 
 	switch (cmd) {
 	case VCA_RESET:
@@ -108,7 +141,7 @@ static long vca_mgr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			goto finish;
 		}
 		snprintf(path, sizeof(path), "vca_ioctl_thread%d\n", td->desc.cpu_id);
-		if (IS_ERR(kthread_run(ioctl_thread, td, path))) {
+		if (vca_mgr_run_thread(vca_dev, td, path)) {
 			kfree(td);
 			rc = -ECHILD;
 			goto finish;
@@ -138,7 +171,7 @@ static long vca_mgr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			goto finish;
 		}
 		snprintf(path, sizeof(path), "vca_ioctl_thread%d\n", td->desc.cpu_id);
-		if (IS_ERR(kthread_run(ioctl_thread, td, path))) {
+		if (vca_mgr_run_thread(vca_dev, td, path)) {
 			kfree(td);
 			rc = -ECHILD;
 			goto finish;
@@ -208,7 +241,7 @@ static long vca_mgr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			goto finish;
 		}
 		snprintf(path, sizeof(path), "vca_ioctl_set_smb_thread%p\n", td->vca_dev);
-		if (IS_ERR(kthread_run(ioctl_thread, td, path))) {
+		if (vca_mgr_run_thread(vca_dev, td, path)) {
 			kfree(td);
 			rc = -ECHILD;
 			goto finish;
@@ -310,6 +343,9 @@ static int vca_mgr_driver_probe(struct vca_mgr_device *vca_dev)
 	init_completion(&vca_dev->cpu_threads_compl);
 	init_completion(&vca_dev->wait_start_compl);
 	mutex_init(&vca_dev->ioctrl_mutex);
+	atomic_set(&vca_dev->threads, 0);
+	init_waitqueue_head(&vca_dev->threads_wq);
+	vca_dev->dying = false;
 
 	mdev->minor = MISC_DYNAMIC_MINOR;
 	snprintf(vca_dev->misc_dev_name, sizeof(vca_dev->misc_dev_name),
@@ -331,9 +367,26 @@ static int vca_mgr_driver_probe(struct vca_mgr_device *vca_dev)
 
 static void vca_mgr_driver_remove(struct vca_mgr_device *vca_dev)
 {
+	misc_deregister(&vca_dev->misc_dev);
+
+	/* no new threads, and a later VCA_POWER_BUTTON cannot re-init wait_start_compl */
+	mutex_lock(&vca_dev->ioctrl_mutex);
+	vca_dev->dying = true;
+	mutex_unlock(&vca_dev->ioctrl_mutex);
+
 	complete_all(&vca_dev->cpu_threads_compl);
 	complete_all(&vca_dev->wait_start_compl);
-	misc_deregister(&vca_dev->misc_dev);
+
+	/*
+	 * The threads call into plx87xx with this device's parent: wait for
+	 * them. With cpu_threads_compl completed they no longer wait out a
+	 * button hold; a reset may still wait for an LBP operation, which has
+	 * its own timeouts.
+	 */
+	while (!wait_event_timeout(vca_dev->threads_wq,
+				   !atomic_read(&vca_dev->threads), 10 * HZ))
+		dev_warn(&vca_dev->dev, "%s: waiting for %d power/reset thread(s)\n",
+			 __func__, atomic_read(&vca_dev->threads));
 }
 
 static struct vca_mgr_device_id id_table[] = {
