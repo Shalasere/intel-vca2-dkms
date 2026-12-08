@@ -256,14 +256,16 @@ static void plx_release_callbacks(struct plx_device *xdev)
 	spin_lock(&xdev->irq_info.plx_thread_lock);
 	spin_lock_irqsave(&xdev->irq_info.plx_intr_lock, flags);
 	for (i = 0; i < PLX_NUM_OFFSETS; i++) {
+		/* callbacks are spread over the offsets: do not stop at a gap */
 		if (list_empty(&xdev->irq_info.cb_list[i]))
-			break;
+			continue;
 
 		list_for_each_safe(pos, tmp, &xdev->irq_info.cb_list[i]) {
 			intr_cb = list_entry(pos, struct plx_intr_cb, list);
 			list_del(pos);
 			ida_simple_remove(&xdev->irq_info.cb_ida,
 					  intr_cb->cb_id);
+			kfree(intr_cb->name);
 			kfree(intr_cb);
 		}
 	}
@@ -350,10 +352,14 @@ static int plx_setup_intx(struct plx_device *xdev, struct pci_dev *pdev)
 	rc = plx_irq_set_affinity_node_hint(pdev);
 
         if (rc)
-            goto err;
+            goto err_irq;
 
 	dev_dbg(&pdev->dev, "intx irq setup\n");
 	return 0;
+err_irq:
+	/* the handler must not outlive this failed setup (xdev is freed) */
+	plx_irq_clean_affinity_node_hint(pdev);
+	free_irq(pdev->irq, xdev);
 err:
 	plx_release_callbacks(xdev);
 err_nomem:

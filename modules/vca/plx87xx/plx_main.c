@@ -596,6 +596,8 @@ static int plx_identify_self(struct plx_device *xdev)
 	if (found_dev == NULL)
 		return -ENOENT;
 
+	/* the loop breaks with a reference held; only the position is needed */
+	pci_dev_put(found_dev);
 	xdev->card_id = card_id;
 
 	return 0;
@@ -925,6 +927,7 @@ static int plx_probe(struct pci_dev *pdev,
 	int rc;
 	struct plx_device *xdev;
 	enum vca_card_type card_type = VCA_UNKNOWN;
+	bool hw_inited = false;
 
 	dev_info(&pdev->dev,
 		"buildinfo: build no " BUILD_NUMBER ", built on " BUILD_ONDATE ".\n");
@@ -974,6 +977,7 @@ static int plx_probe(struct pci_dev *pdev,
 		dev_err(&pdev->dev, "plx_hw_init failed %d\n", rc);
 		goto unmap_resources;
 	}
+	hw_inited = true;
 
 	if (!xdev->link_side) {
 		rc = plx_identify_self(xdev);
@@ -1036,6 +1040,8 @@ static int plx_probe(struct pci_dev *pdev,
 			if (rc) {
 				dev_err(&pdev->dev, "%s error initialiing LBP rc %d\n",
 					__func__, rc);
+				/* xdev is freed below: do not leave it in plx_contexts */
+				unregister_plx_context(xdev);
 				goto dma_remove;
 			}
 		}
@@ -1108,6 +1114,9 @@ cleanup_debug_dir:
 free_interrupts:
 	plx_free_interrupts(xdev, pdev);
 unmap_resources:
+	/* frees the A-LUT manager; every -EPROBE_DEFER used to leak it */
+	if (hw_inited)
+		plx_hw_deinit(xdev);
 	if ((xdev->link_side) && (rc != -EPROBE_DEFER))
 		plx_write_spad(xdev, PLX_LBP_SPAD_i7_READY, PLX_LBP_i7_DRV_PROBE_ERROR);
 	plx_unmap_resources(xdev);
@@ -1179,7 +1188,8 @@ static int __init plx_init(void)
 
 	plx_init_debugfs();
 	if (!plx_init_procfs()) {
-		ret = 1;
+		/* a positive value would leave the module loaded without a driver */
+		ret = -ENOMEM;
 		pr_err("plx_init_procfs failed\n");
 		goto cleanup_debugfs;
 	}

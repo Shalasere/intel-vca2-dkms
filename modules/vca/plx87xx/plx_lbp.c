@@ -62,8 +62,12 @@ static struct mutex * get_lbp_lock(unsigned int card_id, unsigned int cpu_id)
 void plx_lbp_reset_start(unsigned int card_id, unsigned int cpu_id)
 {
 	if (card_id < MAX_VCA_CARDS && cpu_id < MAX_VCA_CARD_CPUS) {
+		struct plx_device * context;
 		mutex_lock(get_lbp_lock(card_id, cpu_id));
-		plx_contexts[card_id][cpu_id]->lbp_resetting = true;
+		/* the context is gone while its device is being removed */
+		context = plx_contexts[card_id][cpu_id];
+		if (context)
+			context->lbp_resetting = true;
 	}
 }
 EXPORT_SYMBOL_GPL(plx_lbp_reset_start);
