@@ -125,10 +125,13 @@ plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
 	if (rc) {
 		dev_err(&pdev->dev,
 			"failed to create dma_hand file, rc: %d\n", rc);
-		goto free_device;
+		goto remove_dma;
 	}
 
 	return 0;
+remove_dma:
+	/* registered with dmaengine and holding an IRQ: undo before kfree */
+	plx_dma_remove(dma_dev);
 free_device:
 	kfree(dma_dev);
 done:

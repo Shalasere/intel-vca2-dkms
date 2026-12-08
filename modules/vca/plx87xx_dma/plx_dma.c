@@ -24,6 +24,7 @@
 #include <linux/version.h>
 #include "plx_dma.h"
 #include <linux/vmalloc.h>
+#include <linux/debugfs.h>
 
 #include "../common/vca_common.h"
 #include "../plx87xx/plx_intr.h"
@@ -139,10 +140,12 @@ static void plx_dma_chan_clear_desc_ring(struct plx_dma_chan *ch)
 	plx_dma_ch_reg_write(ch, PLX_DMA_NEXT_DESC_ADDR_LOW, 0x0);
 }
 
-static inline void plx_dma_disable_chan(struct plx_dma_chan *ch)
+/* returns false if the engine did not confirm the graceful pause */
+static inline bool plx_dma_disable_chan(struct plx_dma_chan *ch)
 {
 	struct device *dev = plx_dma_ch_to_device(ch);
 	u32 ctrl_reg = plx_dma_ch_reg_read(ch, PLX_DMA_CTRL_STATUS);
+	bool paused = true;
 	int i;
 
 	if (!(ctrl_reg & PLX_DMA_CTRL_START))
@@ -159,12 +162,15 @@ static inline void plx_dma_disable_chan(struct plx_dma_chan *ch)
 		if (ctrl_reg & PLX_DMA_CTRL_PAUSE_DONE_STATUS)
 			goto exit;
 
-		mdelay(1000);
+		/* process context (dma_release_channel): do not busy-wait */
+		msleep(1000);
 	}
 	dev_err(dev, "%s graceful pause timed out 0x%x head %d tail %d\n",
 		__func__, ctrl_reg, ch->head, ch->last_tail);
+	paused = false;
 exit:
 	plx_dma_chan_clear_desc_ring(ch);
+	return paused;
 }
 
 static inline void plx_dma_enable_chan(struct plx_dma_chan *ch)
@@ -415,11 +421,20 @@ u32 plx_get_hw_next_desc(struct plx_dma_chan *ch)
 static void plx_dma_free_chan_resources(struct dma_chan *ch)
 {
 	struct plx_dma_chan *plx_ch = to_plx_dma_chan(ch);
+	bool paused = plx_dma_disable_chan(plx_ch);
 
-	plx_dma_disable_chan(plx_ch);
 	plx_dma_chan_mask_intr(plx_ch);
 	plx_dma_cleanup(plx_ch);
-	plx_dma_free_desc_ring(plx_ch);
+	/*
+	 * An engine that did not pause, or is hung, may still write back
+	 * descriptor status into the ring (write-back is enabled): keep it.
+	 */
+	if (paused && !plx_ch->dma_hang)
+		plx_dma_free_desc_ring(plx_ch);
+	else
+		dev_crit(plx_dma_ch_to_device(plx_ch),
+			 "%s engine not stopped (paused %d, dma_hang %d): descriptor ring leaked on purpose\n",
+			 __func__, paused, plx_ch->dma_hang);
 	plx_debug_destroy();
 }
 
@@ -749,6 +764,8 @@ static inline void plx_dma_free_irq(struct plx_dma_device *plx_dma_dev)
 	struct pci_dev *pdev = plx_dma_dev->pdev;
 	struct device *dev = &pdev->dev;
 
+	/* free_irq warns if the affinity hint set in plx_dma_setup_irq is left */
+	plx_irq_clean_affinity_node_hint(pdev);
 	devm_free_irq(dev, pdev->irq, plx_dma_dev);
 	if (pci_dev_msi_enabled(pdev))
 		pci_disable_msi(pdev);
@@ -852,6 +869,9 @@ static void plx_unregister_dma_device(struct plx_dma_device *plx_dma_dev)
 
 void plx_dma_remove(struct plx_dma_device *plx_dma_dev)
 {
+	/* the files point at plx_dma_dev, which the caller frees next */
+	debugfs_remove_recursive(plx_dma_dev->dbg_dir);
+	plx_dma_dev->dbg_dir = NULL;
 	plx_unregister_dma_device(plx_dma_dev);
 	plx_dma_uninit(plx_dma_dev);
 }
