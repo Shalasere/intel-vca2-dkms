@@ -67,7 +67,7 @@ stage 2a merge).
 Other audit observations: B4 (closing disks after a node was powered off can wedge the DMA
 engine before unload) is not a teardown fix and is unchanged: do not close blockio disks of a
 dead node with `remote_read=dma`. D8 (debug-only debugfs submits) and V4 (SUSPECTED) unchanged.
-`plx_shutdown` still calls the whole remove; it now uses the host order above.
+`plx_shutdown` no longer calls the whole remove on the host: see section 9.
 
 ### Node-side (shared code) notes
 
@@ -193,9 +193,12 @@ modules in by a route that does not depend on it (step 1).
    `vcactl pwrbtn-long 0 0` and wait for `power_off`. Repeat `vcactl reset 0 0` with the node in
    BIOS if wanted.
 8. **Unload during a button hold (medium).** Node 0 off. `vcactl pwrbtn-long 0 0; rmmod vca_mgr`
-   within 1 s. Expect rmmod to return within a few seconds, no oops. Note: remove cuts the hold
-   short (as before), which may act as a short press and power the node on: power it off again
-   afterwards (`modprobe vca_mgr; vcactl pwrbtn-long 0 0`).
+   within 1 s: expect it to fail with EBUSY, because the ioctl thread pins vca_mgr until the hold
+   ends (F2); no oops. Then `vcactl pwrbtn-long 0 0; rmmod vca_mgr_extd vca_mgr vca_csm plx87xx`
+   within 1 s (daemon stopped, no file open): removing plx87xx unregisters vca_mgr's device, whose
+   remove completes `cpu_threads_compl` and cuts the hold short; expect rmmod back within a few
+   seconds, no oops. A shortened hold may act as a short press and power the node on: reload and
+   power it off again afterwards (`vcactl pwrbtn-long 0 0`).
 9. **Default parameter, early unload (medium-high).** All nodes off, daemon and timer stopped.
    `tools/vca-reload.sh --no-start boot_power_on=1` (explicit, overriding the modprobe.d option
    from step 2: the first-boot manager runs and starts power-cycling the nodes), then within 10 s, by hand (node states are changing, so the script's
@@ -229,3 +232,29 @@ modules in by a route that does not depend on it (step 1).
    missed `module_put` on some open/release path would make plx87xx unremovable until reboot;
    watch `/sys/module/plx87xx/refcnt` return to 0 in step 4. Also, the first unload after
    installing runs the old code (step 2).
+
+## 9. Review fixes
+
+Branch `review-fixes`, one commit each, build-verified only (host and node, 6.12.111 and
+6.19.14; 0 errors, warnings the pre-existing ones of section 6).
+
+* **plx87xx `.shutdown` (host):** no longer the full remove, whose waits (vca_mgr threads, vop
+  joins, peer operations) could hang a reboot. It stops the first-boot manager(s) (bounded by a
+  hold in progress, about 6 s), withdraws the device-page address (read-back flush), masks the
+  doorbells and clears bus master; it frees nothing. Card (node) side unchanged (full remove).
+  Shutdown had called the full remove since the original Intel code.
+* **plx87xx first-boot manager:** the 500 ms pause between the hold and the short press is
+  woken by `kthread_stop()` and followed by a `kthread_should_stop()` check, so a stop there no
+  longer presses the button and powers the node on. Comment corrected.
+* **plx87xx `plx_stop_first_boot_mgr`:** takes the task with `xchg()`, so concurrent unbinds
+  (cpu0 also stops its siblings) cannot stop/put it twice.
+* **vca_mgr_extd:** ioctls run under a per-device `ioctrl_mutex` and return `-ENODEV` once
+  remove has set `dying` (vca_mgr's pattern); remove waits for an ioctl in progress (EEPROM
+  update). vca_csm unchanged: its unlocked `dying` check stays, because holding
+  `vca_csm_mutex` across the ioctl would self-deadlock in CSM_START/CSM_STOP and block sysfs
+  readers for a whole LBP operation; it needs the deferred rundown (F11).
+* **plx87xx_dma `probe_reset`:** default 1 in the host build, 0 in the node build (`HOST` from
+  `modules/Kbuild`), settable on both. If the device has a reset method and the reset fails
+  (including `-ENOTTY` from `pci_dev_wait()`, which is how "did not come back" is reported),
+  probe fails; no reset method: warn and continue as before.
+* Test plan step 8 corrected.
