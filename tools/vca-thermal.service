@@ -1,0 +1,7 @@
+[Unit]
+Description=VCA2 thermal guard (one pass)
+ConditionPathExists=/usr/sbin/vcactl
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vca-thermal.sh

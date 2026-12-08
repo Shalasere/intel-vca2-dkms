@@ -35,7 +35,7 @@ static inline struct plx_device *vpdev_to_xdev(struct vop_device *vpdev)
  * Select the matching callback ABI and always delegate the mapping to the
  * parent PCI device.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)	/* map_page -> map_phys */
 static dma_addr_t
 _plx_dma_map_phys(struct device *dev, phys_addr_t phys, size_t size,
 		  enum dma_data_direction dir, unsigned long attrs)

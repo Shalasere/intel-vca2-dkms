@@ -162,6 +162,11 @@ static void vop_vring_info_show(struct seq_file *s, struct vring* v, const char 
 	u16 used_idx = v->used ? v->used->idx : 0;
 
 	seq_printf(s, "vring : %s %s\n", side, name);
+	if (!v->num) {
+		/* ring not set up yet (node not booted): nothing to index */
+		seq_puts(s, "not initialised\n");
+		return;
+	}
 	seq_printf(s, "num:%04x desc:%p avail.ring:%p used.ring:%p\n",
 			v->num, v->desc, v->avail ? v->avail->ring : NULL, v->used ? v->used->ring : NULL);
 	seq_printf(s, "avail.idx:%04x(%04x) used.idx: %04x(%04x)\n",
@@ -308,6 +313,9 @@ static void vop_cdev_items_show(struct seq_file *s, struct vop_dev_common *cdev)
 	struct buffer_dma_item *item = NULL;
 	unsigned int i;
 
+	if (!ring)
+		return;
+
 	seq_printf(s, "transfer items ring buffer : rcv_idx: %08x dma_send:%04x transfer_done:%04x\n",
 			ring->indicator_rcv, (u32)ring->counter_dma_send, (u32)ring->counter_done_transfer);
 	for(i=0; i<VOP_RING_SIZE; i++) {
@@ -334,9 +342,15 @@ static void vop_cdev_info_show(struct seq_file *s, struct vop_dev_common *cdev, 
 	struct vop_vringh  *local_tx_vring = cdev->vringh_tx;
 	const char* local = host ? "host" : "card";
 
-	if (!local_rx_vring || !local_rx_vring) {
+	if (!local_rx_vring || !local_tx_vring) {
 		seq_printf(s, "%s tx vringh: rings not ready local_rx_vring: %p "
 				"local_tx_vring: %p\n", local,local_rx_vring, local_tx_vring);
+		return;
+	}
+
+	if (!local_tx_vring->vrh.vring.num || !local_rx_vring->vrh.vring.num) {
+		/* node not booted: the rings and kvec buffers are not set up */
+		seq_printf(s, "%s vrings not initialised\n", local);
 		return;
 	}
 

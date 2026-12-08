@@ -1,0 +1,99 @@
+# VCA2 software stack: improvement plan (revision 2)
+
+Status: plan only, nothing started. Revision 2, 2026-12-08, after a three-step
+review (supporting-evidence round, independent attack round, mediation) scoped
+to the five claims revision 1 stood on. Revision 1 proposed a staged rewrite;
+the review changed the default to "fix the working stack first, rewrite only
+behind a review gate".
+
+## Goal
+
+A maintainable host and node stack for the Intel VCA2 (VCA1585LMV) that
+survives kernel upgrades, works on hosts where CPU reads through the bridge do
+not complete (compono), and lets nodes run a current distribution.
+
+## Fixed points
+
+- Node BIOS 0ACIE203: scratchpad boot protocol (LBP, uses all 8 scratchpads)
+  and the block-I/O wire format (version 0x04; READ/WRITE/SYNC only).
+- PLX PEX8749/8717 behaviour, card EEPROM, GPIO power/reset lines.
+- compono: host CPU may write node memory but not read it; DMA engine and
+  BAR0 registers work both ways.
+
+## Review verdicts
+
+| Claim in revision 1 | Verdict | Why |
+|---|---|---|
+| Mainline NTB framework for networking | Undecidable without experiment, and the experiment is large | Access pattern fits compono (each side writes the peer, reads only itself). But: no upstream PLX NT driver, Debian 13 builds neither NTB nor PLX DMA, and scratchpads and the address table are shared with LBP and block-I/O. "1-2 day spike" was wrong. |
+| Delete the forked virtio | Not worth it as its own goal | The fork adds private feature bits (ring bit 30, net bit 24) used by host, node and vendor userspace; Debian exports no vringh. It can only go away if NTB succeeds. |
+| DMA engine timeout/abort/reset | Software safeguards feasible; abort/reset undecidable without experiment | ABORT bits are defined but never used; vendor code says a stuck engine needs a PLX reset. Found a real bug: after a timed-out engine read our bounce buffer is reused while the copy may still be in flight. |
+| Block backend on async file I/O | Feasible, but shrink it | The bottleneck by reading is one engine copy per 32-byte ring entry, which async file I/O does not touch. Backend also ignores short reads/writes. |
+| Modern node kernel | Feasible, move it first | The repo already has a node-side DKMS package (`NODE_DKMS.md`); i915 knows the GPU (0x193A); the IOMMU alias quirk is upstream. Runtime on the card is untested. |
+
+Spot-checked by the session lead: `BLOCKIO_FORCE_DMA_SYNC` defined
+(`vcablk_bcknd_disk.c:44`); ABORT bits unused and "dma hang" comment
+(`plx_dma.h:68,77`, `plx_dma.c:691-697`); no terminate callback; Debian 6.12
+config has `CONFIG_NTB` and `CONFIG_PLX_DMA` unset and exports no
+`vringh_`/`ntb_register` symbols; private feature bits 30 and 24; node DKMS
+documented in `README.md:110`.
+
+Corrections to the review itself:
+- The attack round said data DMA is already asynchronous; wrong for this tree
+  (the sync define is on).
+- The mediator said the host tree builds on 6.19; it does not (`plx_boot.c`
+  uses `map_page`, removed there). Fixing that belongs in stage 0.
+- Upstream `ntb_transport` behaviour is taken from the two rounds agreeing
+  independently, not checked line by line.
+
+## Stages
+
+| # | Title | Scope | Size | Depends on |
+|---|---|---|---|---|
+| 0 | Baseline and safety | Scripted smoke test for nodes 0-2; iperf and fio numbers; guard the debugfs files that can oops; thermal cut-off script; node 0 memory test; `remote_read=cpu` regression; fix the 6.19 build | Small | - |
+| 1 | Debian 13 on a node | Build the existing node DKMS for a Debian 13 kernel, image builder, boot node 1, i915/VA-API check. Intel images kept as the known-good reference | Medium | 0 |
+| 2 | DMA safety | 2a: quarantine the bounce buffer after a timeout, check address-table coverage before submit, propagate errors. 2b: ABORT experiment; add terminate support only if it recovers the channel | Small-medium | 0 |
+| 3 | Block backend fixes | Read ring entries in batches, propagate short read/write errors, fix the ring-full path, then measure with async data DMA. Convert to async file I/O only if fio shows file I/O is the limit | Small | 0, 2 |
+| 4 | Reloadable teardown | Unload and reload the host modules without a compono reboot | Medium | 0 |
+| 5 | Light management layer | Per-node systemd units and a thermal guard on top of existing vcactl; ioctls stay | Small | 4 |
+| 6 | Review gate | Decide from recorded pain whether 7 or 8 is justified | Tiny | 1-5 |
+| 7 | Optional: core driver consolidation | Explicit LBP state table, single node-memory API, remove private buses; ioctl compatibility kept | Large | 6 |
+| 8 | Optional: NTB transport | PLX NT hardware driver on both sides, NTB modules built out of tree, scratchpad and address-table sharing with LBP and block-I/O | Large | 6, 1 |
+
+Stages 1, 2 and 4 are independent after 0.
+
+Dropped from revision 1: the stock-virtio fallback transport; separate DMA
+queues (until starvation is measured); "proper flush/barrier" (the wire has no
+such commands); replacing vcactl/vcactld outright; dropping Intel's images.
+
+## Settled by evidence
+
+- `ntb_transport` reads only local memory and writes only to the peer.
+- Debian 13 has no NTB, no in-tree PLX DMA and no vringh exports.
+- The virtio fork has private feature bits used on both sides.
+- The engine has one channel per function, no terminate callback, completion
+  timeout disabled; a timed-out read leaves a live descriptor.
+- Ring entries are read one engine copy at a time.
+- Block wire has no FUA or discard; version fixed at 0x04.
+- GPU 0x193A is in upstream i915; the alias quirk is upstream.
+
+## Only hardware can settle (cheapest experiment)
+
+| Question | Experiment | Cost |
+|---|---|---|
+| Does ABORT recover a hung engine channel? | Hold one node in reset, issue one engine read to it, write ABORT, watch the status bits, retry on another node | Half a day; one compono reboot if it fails |
+| Does the node BIOS boot Debian 13 with the node DKMS? | Build one image, boot node 1, check disk handover and network | 1-2 days |
+| Does stock i915 give hardware encode on the P580? | `vainfo` and one VA-API H.264 encode | An hour once it boots (HEVC encode needs the non-free media driver) |
+| Is async data DMA safe and faster? | fio in a node with the sync define on, then off | Needs stage 0 numbers |
+| NTB feasibility | Needs most of the hardware driver written first | Deferred to stage 8 |
+| Node 0 intermittent stall | Memory test, default vs `nokaslr` | Under an hour |
+
+## Decisions still open
+
+1. Node OS target (proposed: Debian 13).
+2. Where the repo lives and whether it is ever published.
+3. Whether to keep investigating the Z370 read problem (proposed: no; the
+   engine path is permanent). Latest finding: the node's reply is rejected at
+   the node-facing side of the bridge, not at the root port.
+
+Review reports (session scratchpad, not durable):
+`/tmp/claude-0/-root/27941c87-44eb-4e68-a425-22092f0ea38f/scratchpad/{round1,round2,mediation}.md`
