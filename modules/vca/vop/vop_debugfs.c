@@ -294,15 +294,25 @@ static void vop_vring_used_kvec_ring_show(struct seq_file *s, struct vop_dev_com
 static void vop_vring_kvec_buf_show(struct seq_file *s, struct vop_dev_common *cdev)
 {
 	unsigned int i;
+	bool remote_ok;
 
 	vop_vring_used_kvec_ring_show(s, cdev, &cdev->kvec_buff.local_write_kvecs.used_ring, "local");
+	/*
+	 * The remote rings live in peer memory. Where the CPU cannot read it,
+	 * every access would stall for a completion timeout: skip them.
+	 */
+	remote_ok = cdev->vdev->hw_ops->cpu_read_ok(cdev->vdev) &&
+		    cdev->kvec_buff.remote_write_kvecs.mapped;
+	if (!remote_ok)
+		seq_puts(s, "remote kvec rings: not readable by the CPU on this host, skipped\n");
+	else
 	vop_vring_used_kvec_ring_show(s, cdev, &cdev->kvec_buff.remote_write_kvecs.used_ring, "remote");
 
 	for (i=0; i<KVEC_BUF_NUM; i++) {
 		vop_vring_kvec_ring_show(s, cdev, cdev->kvec_buff.local_write_kvecs.rings + i, "local", i);
 	}
 
-	for (i=0; i<KVEC_BUF_NUM; i++) {
+	for (i=0; remote_ok && i<KVEC_BUF_NUM; i++) {
 		vop_vring_kvec_ring_show(s, cdev, cdev->kvec_buff.remote_write_kvecs.rings + i, "remote", i);
 	}
 }
