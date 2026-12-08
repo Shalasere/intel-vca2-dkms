@@ -907,13 +907,19 @@ static int plx_first_boot_mgr(void *plxdev)
 						plx_identify_cpu_id(xdev), true, NULL);
 
 		/*
-		 * Driver removal: the button is already released (signal_bit
-		 * always releases it), the node is left off.
+		 * Driver removal: the hold is over and the button released
+		 * (signal_bit always releases it). Stopping here or after the
+		 * pause below skips the short press that would power the node
+		 * on; a node that was on is now off. A stop does not cut the
+		 * hold itself short.
 		 */
 		if (kthread_should_stop())
 			goto stopped;
 
-		msleep(500);
+		/* kthread_stop() wakes this sleep early */
+		schedule_timeout_interruptible(msecs_to_jiffies(500));
+		if (kthread_should_stop())
+			goto stopped;
 
 		plx_card_press_power_button(plx_contexts[xdev->card_id][0], NULL,
 						plx_identify_cpu_id(xdev), false, NULL);
