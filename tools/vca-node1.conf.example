@@ -1,5 +1,6 @@
 # /etc/vca/node1.conf - node 1 settings for vca-node.sh (sourced as shell)
-IMAGE=/home/shalasere/vca-images/persistent/node1.vcad
-#IMAGE=/home/shalasere/vca-images/persistent/debian13-node1.vcad
+IMAGE=/home/shalasere/vca-images/persistent/debian13-node1.r2.vcad
+# Intel reference image (Ubuntu 16.04, kernel 4.14):
+#IMAGE=/home/shalasere/vca-images/persistent/node1.vcad
 # RW or RO (passed to vcactl blockio open)
 MODE=RW
