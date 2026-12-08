@@ -160,6 +160,10 @@ struct plx_device {
 	u64 reset_ts;
 	struct mutex reset_lock;
 	bool first_time_boot_mgr;
+	/* first-boot manager thread (task reference held), NULL if none */
+	struct task_struct *first_boot_mgr_task;
+	/* set by plx_remove: clients must not re-arm resources */
+	bool removing;
 
 	struct {
 		union {

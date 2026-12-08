@@ -496,6 +496,14 @@ int plx_hw_init(struct plx_device *xdev, struct pci_dev *pdev)
 	rc = plx_alm_init(&xdev->a_lut_manager, xdev->pdev,
 		xdev->num_ntbs, xdev->aper.len);
 
+	/*
+	 * The clear in _plx_a_lut_enable ran with segments_num == 0 and did
+	 * nothing; entries from a previous driver instance are still in the
+	 * hardware. Host side only: the node side is left as it was.
+	 */
+	if (!rc && !xdev->link_side)
+		plx_a_lut_clear(xdev, xdev->a_lut_array_base);
+
 	dev_info(&xdev->pdev->dev,
 		"programmed a lut segment size to %llx num segments:%x num ntbs:%x\n",
 		xdev->a_lut_manager.segment_size, xdev->a_lut_manager.segments_num,

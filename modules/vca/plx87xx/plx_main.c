@@ -23,6 +23,7 @@
 #include <linux/version.h>
 #include <linux/suspend.h>
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/delay.h>
 
 #ifdef VCA_IN_KERNEL_BUILD
@@ -146,10 +147,12 @@ static int plx_dp_init(struct plx_device *xdev)
 static void plx_dp_uninit(struct plx_device *xdev)
 {
 	dev_info(&xdev->pdev->dev, "%s entered\n", __func__);
+	/* withdraw the address from the peer before the page goes away */
+	plx_set_dp_addr(xdev, 0);
+	plx_read_spad(xdev, PLX_DPLO_SPAD);	/* flush the posted writes */
 	dma_free_coherent(&xdev->pdev->dev, VCA_DP_SIZE, xdev->dp,
 	                        xdev->dp_dma_addr);
-	plx_set_dp_addr(xdev, 0);
-
+	xdev->dp = NULL;
 }
 
 /* Notify remote side about initialized DP*/
@@ -412,10 +415,10 @@ err:
 static void plx_unregister_device(struct plx_device *xdev)
 {
 	if (!xdev->link_side) {
-		if (xdev->vca_csm_dev) {
-			vca_csm_unregister_device(xdev->vca_csm_dev);
-			xdev->vca_csm_dev = NULL;
-		}
+		/*
+		 * vca_mgr first: it powers and resets every node on the card
+		 * and must not act while the other clients are torn down.
+		 */
 		if (xdev->vca_mgr_dev) {
 			vca_mgr_unregister_device(xdev->vca_mgr_dev);
 			xdev->vca_mgr_dev = NULL;
@@ -423,6 +426,10 @@ static void plx_unregister_device(struct plx_device *xdev)
 		if (xdev->vca_mgr_extd_dev) {
 			vca_mgr_extd_unregister_device(xdev->vca_mgr_extd_dev);
 			xdev->vca_mgr_extd_dev = NULL;
+		}
+		if (xdev->vca_csm_dev) {
+			vca_csm_unregister_device(xdev->vca_csm_dev);
+			xdev->vca_csm_dev = NULL;
 		}
 #if VCA_BUILD_BLOCKIO
 		if (xdev->blockio.be_dev) {
@@ -855,8 +862,14 @@ static bool plx_wait_good_link(struct plx_device *xdev)
 		}
 		else
 			dev_dbg(&xdev->pdev->dev, "%s: No link yet\n", __func__);
-		if (++retry_count < LINK_WAIT_TIMEOUT)
-			msleep(1000);
+		if (++retry_count < LINK_WAIT_TIMEOUT) {
+			/* kthread_stop() wakes this sleep early */
+			if (kthread_should_stop())
+				return false;
+			schedule_timeout_interruptible(msecs_to_jiffies(1000));
+		}
+		if (kthread_should_stop())
+			return false;
 	}
 	return false;
 }
@@ -887,8 +900,18 @@ static int plx_first_boot_mgr(void *plxdev)
 	while (tries_pwr) {
 		--tries_pwr;
 
+		if (kthread_should_stop())
+			goto stopped;
+
 		plx_card_press_power_button(plx_contexts[xdev->card_id][0], NULL,
 						plx_identify_cpu_id(xdev), true, NULL);
+
+		/*
+		 * Driver removal: the button is already released (signal_bit
+		 * always releases it), the node is left off.
+		 */
+		if (kthread_should_stop())
+			goto stopped;
 
 		msleep(500);
 
@@ -898,6 +921,8 @@ static int plx_first_boot_mgr(void *plxdev)
 		if (plx_wait_good_link(xdev)) {
 			err = 0;
 			goto exit;
+		} else if (kthread_should_stop()) {
+			goto stopped;
 		} else {
 			dev_info(&xdev->pdev->dev, "No good node link for %d seconds, "
 					"left tries of power button cycles %i\n",
@@ -907,10 +932,50 @@ static int plx_first_boot_mgr(void *plxdev)
 
 	dev_err(&xdev->pdev->dev, "Node link cannot be established!!!\n");
 	err = -ETIME;
+	goto exit;
 
+stopped:
+	dev_info(&xdev->pdev->dev, "%s: stopped by driver removal\n", __func__);
+	err = -EINTR;
 exit:
 	xdev->first_time_boot_mgr = false;
 	return err;
+}
+
+/**
+ * plx_stop_first_boot_mgr - stop the first-boot manager of @xdev and wait
+ * for it. Takes up to about 6 s if a power-button hold is in progress.
+ * @xdev: plx device structure
+ */
+static void plx_stop_first_boot_mgr(struct plx_device *xdev)
+{
+	struct task_struct *task = xdev->first_boot_mgr_task;
+
+	if (!task)
+		return;
+	xdev->first_boot_mgr_task = NULL;
+	kthread_stop(task);
+	put_task_struct(task);
+	xdev->first_time_boot_mgr = false;
+}
+
+/**
+ * plx_stop_card_boot_mgrs - stop the first-boot managers that use @xdev.
+ * Every node's manager presses its button through cpu0's device, so
+ * removing cpu0 stops all of them on the card.
+ * @xdev: plx device structure
+ */
+static void plx_stop_card_boot_mgrs(struct plx_device *xdev)
+{
+	int i;
+
+	plx_stop_first_boot_mgr(xdev);
+	if (xdev->link_side || plx_identify_cpu_id(xdev) != 0 ||
+	    xdev->card_id >= MAX_VCA_CARDS)
+		return;
+	for (i = 1; i < MAX_VCA_CARD_CPUS; i++)
+		if (plx_contexts[xdev->card_id][i])
+			plx_stop_first_boot_mgr(plx_contexts[xdev->card_id][i]);
 }
 
 /**
@@ -1065,8 +1130,21 @@ static int plx_probe(struct pci_dev *pdev,
 		else if (xdev->card_type & VCA_MV) {
 			plx_init_vca_g2_gpios(plx_contexts[xdev->card_id][0]);
 			if (boot_power_on) {
+				struct task_struct *task;
+
 				xdev->first_time_boot_mgr = true;
-				kthread_run(plx_first_boot_mgr, (void *) xdev, "VCA first boot mgr");
+				task = kthread_create(plx_first_boot_mgr, (void *) xdev,
+						      "VCA first boot mgr");
+				if (IS_ERR(task)) {
+					xdev->first_time_boot_mgr = false;
+					dev_err(&pdev->dev, "cannot start first boot manager: %ld\n",
+						PTR_ERR(task));
+				} else {
+					/* tracked so that remove can stop it */
+					get_task_struct(task);
+					xdev->first_boot_mgr_task = task;
+					wake_up_process(task);
+				}
 			} else {
 				xdev->first_time_boot_mgr = false;
 				dev_info(&pdev->dev, "boot_power_on=0: node power state left unchanged\n");
@@ -1098,6 +1176,7 @@ static int plx_probe(struct pci_dev *pdev,
 	goto exit;
 
 blockio_dev_page_dealloc:
+	plx_stop_card_boot_mgrs(xdev);
 	if (xdev->link_side)
 		plx_dealloc_blockio_dev_page(xdev);
 lbp_deinit:
@@ -1130,6 +1209,52 @@ exit:
 	return rc;
 }
 
+/*
+ * plx_remove_host - host-side removal, plx_probe in reverse:
+ *  1. stop the first-boot manager(s), so nothing presses buttons any more;
+ *  2. unregister the clients: vca_mgr/vca_mgr_extd (they wait for their
+ *     power/reset threads), csm (stops vop), blockio backend;
+ *  3. LBP doorbell and the plx_contexts entry, now that no client can
+ *     start an LBP operation or a reset;
+ *  4. withdraw the device-page address from the scratchpads, then mask
+ *     and free the interrupt, before the data the callbacks use is freed;
+ *  5. bounce buffer, then the DMA channel (vop and blockio are gone);
+ *  6. clear the A-LUT and free its manager, free the device page, unmap.
+ * The only waits on the peer are vop's bounded "node not responding" loop
+ * (about 4 s per virtio device with the node off) and in-flight LBP
+ * operations, which have their own timeouts.
+ */
+static void plx_remove_host(struct plx_device *xdev, struct pci_dev *pdev)
+{
+	dev_info(&pdev->dev, "%s entered\n", __func__);
+	xdev->removing = true;
+
+	plx_stop_card_boot_mgrs(xdev);
+	plx_remove_symlink_to_dma_engine(xdev);
+	plx_unregister_device(xdev);
+	plx_delete_debug_dir(xdev);
+
+	plx_try_deinit_lbp(xdev);
+
+	plx_set_dp_addr(xdev, 0);
+	plx_read_spad(xdev, PLX_DPLO_SPAD);	/* flush the posted writes */
+	plx_free_interrupts(xdev, pdev);
+
+	plx_remote_exit(xdev);
+	plx_free_dma_chan(xdev);
+
+	spin_lock(&xdev->alm_lock);
+	plx_a_lut_clear(xdev, xdev->a_lut_array_base);
+	plx_mmio_write(&xdev->mmio, 0, xdev->reg_base + PLX_A_LUT_CONTROL);
+	spin_unlock(&xdev->alm_lock);
+	plx_hw_deinit(xdev);
+
+	plx_dp_uninit(xdev);
+	plx_unmap_resources(xdev);
+	plx_pci_device_deinit(pdev);
+	plx_device_destroy(xdev);
+}
+
 /**
  * plx_remove - Device Removal Routine
  * plx_remove is called by the PCI subsystem to alert the driver
@@ -1143,6 +1268,13 @@ static void plx_remove(struct pci_dev *pdev)
 
 	if (!xdev)
 		return;
+
+	if (!xdev->link_side) {
+		plx_remove_host(xdev, pdev);
+		return;
+	}
+
+	/* card (node) side: unchanged */
 
 	plx_try_deinit_lbp(xdev);
 

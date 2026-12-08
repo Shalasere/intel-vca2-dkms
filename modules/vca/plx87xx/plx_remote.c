@@ -255,6 +255,12 @@ int plx_remote_read(struct plx_device *xdev, const void __iomem *va,
 	}
 
 	mutex_lock(&xdev->remote_lock);
+	if (!xdev->remote_buf) {
+		/* plx_remote_exit() ran after the unlocked check above */
+		mutex_unlock(&xdev->remote_lock);
+		memset(dst, 0, len);
+		return -ENODEV;
+	}
 	if (xdev->remote_mode == PLX_REMOTE_UNKNOWN)
 		err = plx_remote_self_test(xdev, va);
 	if (!err && xdev->remote_mode == PLX_REMOTE_DMA)
@@ -305,6 +311,8 @@ void plx_remote_init(struct plx_device *xdev)
 
 void plx_remote_exit(struct plx_device *xdev)
 {
+	/* wait for a reader inside plx_remote_read_dma() */
+	mutex_lock(&xdev->remote_lock);
 	/* a failed copy may still land in it: leak it on purpose */
 	if (xdev->remote_buf && xdev->remote_dma_failed)
 		dev_warn(&xdev->pdev->dev,
@@ -314,4 +322,5 @@ void plx_remote_exit(struct plx_device *xdev)
 				  PLX_REMOTE_BUF_SIZE, xdev->remote_buf,
 				  xdev->remote_buf_da);
 	xdev->remote_buf = NULL;
+	mutex_unlock(&xdev->remote_lock);
 }

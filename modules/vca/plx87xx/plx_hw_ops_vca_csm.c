@@ -122,14 +122,17 @@ static void plx_stop(struct vca_csm_device *cdev, bool force)
 	{
 		int rc;
 		vcablkbe_unregister_f2b_callback(xdev->blockio.be_dev);
-		if (!xdev->link_side) {
-			/* Refresh doorbell */
-			xdev->blockio.ftb_db = plx_next_db(xdev);
-		}
-		rc = vcablkbe_register_f2b_callback(xdev->blockio.be_dev);
-		if (rc)
-		{
-			pr_err("%s: failed blockio initialization, rc=%d\n", __func__, rc);
+		/* the backend is destroyed right after this during plx_remove */
+		if (!xdev->removing) {
+			if (!xdev->link_side) {
+				/* Refresh doorbell */
+				xdev->blockio.ftb_db = plx_next_db(xdev);
+			}
+			rc = vcablkbe_register_f2b_callback(xdev->blockio.be_dev);
+			if (rc)
+			{
+				pr_err("%s: failed blockio initialization, rc=%d\n", __func__, rc);
+			}
 		}
 	}
 #endif
