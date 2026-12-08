@@ -955,11 +955,11 @@ exit:
  */
 static void plx_stop_first_boot_mgr(struct plx_device *xdev)
 {
-	struct task_struct *task = xdev->first_boot_mgr_task;
+	/* xchg: concurrent unbinds (cpu0 stops its siblings) stop it once */
+	struct task_struct *task = xchg(&xdev->first_boot_mgr_task, NULL);
 
 	if (!task)
 		return;
-	xdev->first_boot_mgr_task = NULL;
 	kthread_stop(task);
 	put_task_struct(task);
 	xdev->first_time_boot_mgr = false;
