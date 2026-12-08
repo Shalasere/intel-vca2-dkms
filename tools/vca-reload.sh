@@ -194,6 +194,12 @@ stop_users() {
 		die "vcactl still running after 20 s: $(pgrep -a -x vcactl | tr '\n' ' ')"
 	fi
 
+	# started as a service: stop it that way so systemd's view stays right
+	if systemctl -q is-active vcactld.service 2>/dev/null; then
+		daemon_was_running=1
+		say "stopping vcactld.service"
+		[ "$dry" = 1 ] || systemctl stop vcactld.service
+	fi
 	pids=$(pgrep -x vcactld 2>/dev/null | tr '\n' ' ')
 	if [ -n "$pids" ]; then
 		daemon_was_running=1
@@ -321,7 +327,9 @@ start_users() {
 		else
 			say "starting $VCACTLD"
 			if [ "$dry" = 1 ]; then
-				echo "  [dry-run] setsid $VCACTLD </dev/null >/dev/null 2>&1 &"
+				echo "  [dry-run] start vcactld (service if installed, else setsid)"
+			elif systemctl cat vcactld.service >/dev/null 2>&1; then
+				systemctl start vcactld.service || say "WARNING: vcactld.service failed to start"
 			else
 				setsid "$VCACTLD" </dev/null >/dev/null 2>&1 &
 				sleep 2

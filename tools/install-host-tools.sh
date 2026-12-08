@@ -12,7 +12,7 @@ install -d "$D/usr/local/sbin" "$D/etc/systemd/system" "$D/etc/vca" "$D/usr/loca
 for f in vca-node.sh vca-thermal.sh vca-reload.sh vca-smoke.sh; do
 	install -m 0755 "$f" "$D/usr/local/sbin/$f"
 done
-for f in vca-node@.service vca-thermal.service vca-thermal.timer; do
+for f in vcactld.service vca-node@.service vca-thermal.service vca-thermal.timer; do
 	install -m 0644 "$f" "$D/etc/systemd/system/$f"
 done
 install -m 0644 ../docs/NODE_UNITS.md "$D/usr/local/share/doc/vca/NODE_UNITS.md"

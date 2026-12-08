@@ -70,3 +70,13 @@ then the script's TERM trap), the thermal-guard hand-off, and host shutdown
 ordering (`vcactld` is started from a shell, not a unit, so at host shutdown
 it may be killed before the units stop and `vcactl` then cannot reach the
 card: stop the nodes before rebooting the host).
+
+## vcactld as a service
+
+`vcactld.service` runs the control daemon and is the one unit meant to be
+enabled (`systemctl enable vcactld`). After it starts it runs
+`vca-node.sh settle`: after a host boot, off nodes read `link_down` instead of
+`power_off`, and the one-node rule does not accept that as off, so `settle`
+forces each such node off once (nodes owned by an active `vca-node@N` are left
+alone). `vca-reload.sh` stops and starts the daemon through the service when
+it is installed.

@@ -1,0 +1,15 @@
+[Unit]
+Description=Intel VCA2 control daemon (vcactld)
+After=systemd-modules-load.service
+ConditionPathExists=/sys/class/vca
+ConditionFileIsExecutable=/usr/sbin/vcactld
+
+[Service]
+Type=forking
+ExecStart=/usr/sbin/vcactld
+# after a host boot off nodes read "link_down"; make them "power_off"
+ExecStartPost=-/usr/local/sbin/vca-node.sh settle
+TimeoutStartSec=3min
+
+[Install]
+WantedBy=multi-user.target

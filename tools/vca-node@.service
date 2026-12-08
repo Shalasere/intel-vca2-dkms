@@ -3,6 +3,7 @@ Description=VCA2 card 0 node %i
 Documentation=file:///usr/local/share/doc/vca/NODE_UNITS.md
 ConditionPathExists=/usr/sbin/vcactl
 After=network.target vcactld.service
+Wants=vcactld.service
 
 [Service]
 Type=oneshot

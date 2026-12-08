@@ -29,9 +29,11 @@ LOCK=/run/vca-node.lock
 say() { echo "vca-node $node: $*"; }
 die() { rc=$1; shift; echo "vca-node ${node:-?}: ERROR: $*" >&2; exit "$rc"; }
 
-[ $# -eq 2 ] || { echo "usage: $0 start|stop|status N" >&2; exit 2; }
+[ "${1:-}" = settle ] && set -- settle all
+[ $# -eq 2 ] || { echo "usage: $0 start|stop|status N | settle" >&2; exit 2; }
 cmd=$1 node=$2
-case "$node" in 0|1|2) ;; *) node=; die 2 "node must be 0, 1 or 2" ;; esac
+case "$node" in 0|1|2) ;; all) [ "$cmd" = settle ] || { node=; die 2 "node must be 0, 1 or 2"; } ;;
+*) node=; die 2 "node must be 0, 1 or 2" ;; esac
 [ -r /etc/vca/vca.conf ] && . /etc/vca/vca.conf
 [ -r "/etc/vca/node$node.conf" ] && . "/etc/vca/node$node.conf"
 
@@ -174,7 +176,27 @@ do_stop() {
 	say "off"
 }
 
-case "$cmd" in start|stop|status) ;; *) die 2 "unknown command '$cmd' (start|stop|status)" ;; esac
+# After a host boot (driver loaded with boot_power_on=0) off nodes read
+# "link_down", which is also what a powered node with its link gone reads, so
+# is_off cannot accept it. Force every such node off once, so that the card
+# starts from a known "power_off". Nodes owned by an active unit are left alone.
+do_settle() {
+	i=0
+	while [ -z "$(state 0)" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+	rc=0
+	for n in 0 1 2; do
+		node=$n
+		[ "$(state "$n")" = link_down ] || continue
+		systemctl -q is-active "vca-node@$n.service" 2>/dev/null && continue
+		say "state link_down with no unit active: forcing off"
+		v pwrbtn-long 0 "$n" >/dev/null
+		wait_off "$n" 30 || { say "WARNING: still '$(state "$n")'"; rc=1; }
+	done
+	node=all
+	return $rc
+}
+
+case "$cmd" in start|stop|status|settle) ;; *) die 2 "unknown command '$cmd' (start|stop|status|settle)" ;; esac
 [ "$(id -u)" = 0 ] || die 2 "must run as root"
 [ -x "$V" ] || die 2 "$V not found"
 pgrep -x vcactld >/dev/null || die 2 "vcactld is not running"
