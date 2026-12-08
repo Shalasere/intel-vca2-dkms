@@ -106,12 +106,41 @@ MODULE_PARM_DESC(probe_reset,
 	"Function-level reset the DMA engine when the driver binds (default "
 	PROBE_RESET_DEFAULT ")");
 
+/*
+ * The reset also puts the engine's tuning back to chip defaults (the card's
+ * EEPROM values only return on a host reboot): measured 742 -> 463 MB/s disk
+ * read. Carry these channel registers across it. In CTRL_STATUS only the
+ * configuration bits [29:13] are kept, never the start/pause/status bits.
+ */
+#define PLX_CH0		0x200
+static const struct { u32 off; u32 mask; } plx_reset_keep[] = {
+	{ PLX_CH0 + 0x34, ~0U },		/* MAX_PREFETCH */
+	{ PLX_CH0 + 0x38, 0x3fffe000 },		/* CTRL_STATUS config bits */
+	{ PLX_CH0 + 0x58, ~0U },		/* STA_RAM_THRESH */
+	{ PLX_CH0 + 0x5c, ~0U },		/* STA0_HDR_RAM */
+	{ PLX_CH0 + 0x60, ~0U },		/* STA0_PLD_RAM */
+	{ PLX_CH0 + 0xa4, ~0U },		/* STA1_HDR_RAM */
+	{ PLX_CH0 + 0xa8, ~0U },		/* STA1_PLD_RAM */
+};
+
 static int
 plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
 {
 	int rc;
 	struct plx_dma_device *dma_dev;
 	void __iomem * const *iomap;
+
+	rc = pcim_enable_device(pdev);
+	if (rc)
+		goto done;
+	rc = pcim_iomap_regions(pdev, 0x1, PLX_DRV_NAME);
+	if (rc)
+		goto done;
+	iomap = pcim_iomap_table(pdev);
+	if (!iomap) {
+		rc = -ENOMEM;
+		goto done;
+	}
 
 	if (probe_reset) {
 		/*
@@ -121,6 +150,11 @@ plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
 		 * not exported).
 		 */
 		bool can_reset = pdev->reset_methods[0] != 0;
+		u32 saved[ARRAY_SIZE(plx_reset_keep)];
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(plx_reset_keep); i++)
+			saved[i] = ioread32(iomap[0] + plx_reset_keep[i].off);
 
 		/* probe runs with the device lock held */
 		rc = pci_reset_function_locked(pdev);
@@ -134,21 +168,13 @@ plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
 				"function reset failed (%d), not binding\n", rc);
 			goto done;
 		} else {
+			for (i = 0; i < ARRAY_SIZE(plx_reset_keep); i++)
+				iowrite32(saved[i] & plx_reset_keep[i].mask,
+					  iomap[0] + plx_reset_keep[i].off);
 			dev_info(&pdev->dev, "DMA engine function reset done\n");
 		}
 	}
 
-	rc = pcim_enable_device(pdev);
-	if (rc)
-		goto done;
-	rc = pcim_iomap_regions(pdev, 0x1, PLX_DRV_NAME);
-	if (rc)
-		goto done;
-	iomap = pcim_iomap_table(pdev);
-	if (!iomap) {
-		rc = -ENOMEM;
-		goto done;
-	}
 	rc = pci_set_dma_mask(pdev, DMA_BIT_MASK(64));
 	if (rc)
 		goto done;
