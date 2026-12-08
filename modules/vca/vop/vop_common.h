@@ -182,6 +182,10 @@ struct vop_dev_common {
 	struct completion vrd_complete;
 	struct completion vdm_complete;
 	struct completion vsd_complete;
+	/* the vinit thread has exited (completed by the thread itself) */
+	struct completion init_done;
+	/* the vinit thread started vrd/vdm/vsd */
+	bool workers_started;
 
 	struct vop_device *vdev;
 

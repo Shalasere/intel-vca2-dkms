@@ -166,9 +166,10 @@ void common_dev_heads_up_avail_irq(struct vop_dev_common *cdev)
 			namefmt, 				\
 			## __VA_ARGS__); 			\
     nodecpumask = cpumask_of_node(node);			\
-    set_cpus_allowed_ptr(__k, nodecpumask);			\
-	if (!IS_ERR(__k))					\
+	if (!IS_ERR(__k)) {					\
+		set_cpus_allowed_ptr(__k, nodecpumask);		\
 		wake_up_process(__k);				\
+	}							\
 	__k;							\
 })
 
@@ -1308,18 +1309,25 @@ static int common_dev_init_task(void *data)
 		goto end;
 	}
 
+	/* a worker that could not be created must not be waited for */
 	snprintf(name_task, sizeof(name_task), "vrd%u_%u", card_id, bus_number);
-	kthread_run_on_node(sync_descriptors_read_task, cdev, node, name_task);
+	if (IS_ERR(kthread_run_on_node(sync_descriptors_read_task, cdev, node, name_task)))
+		complete(&cdev->vrd_complete);
 
 	if (cdev->write_in_thread) {
 		snprintf(name_task, sizeof(name_task), "vdm%u_%u", card_id, bus_number);
-		kthread_run_on_node(sync_descriptors_dma_task, cdev, node, name_task);
+		if (IS_ERR(kthread_run_on_node(sync_descriptors_dma_task, cdev, node, name_task)))
+			complete(&cdev->vdm_complete);
 	}
 
 	snprintf(name_task, sizeof(name_task), "vsd%u_%u", card_id, bus_number);
-	kthread_run_on_node(spin_for_used_descriptors_task, cdev, node, name_task);
+	if (IS_ERR(kthread_run_on_node(spin_for_used_descriptors_task, cdev, node, name_task)))
+		complete(&cdev->vsd_complete);
 
-	cdev->ready = VOP_DEV_READY_STATE_WORK;
+	cdev->workers_started = true;
+	/* common_dev_stop() may already have set STOP: do not undo it */
+	cmpxchg(&cdev->ready, VOP_DEV_READY_STATE_STARTING,
+		VOP_DEV_READY_STATE_WORK);
 
 	goto end;
 
@@ -1331,7 +1339,8 @@ err:
 	complete(&cdev->vsd_complete);
 
 end:
-	return ret;
+	/* common_dev_stop() waits for this; the module text must outlive us */
+	kthread_complete_and_exit(&cdev->init_done, ret);
 }
 
 int common_dev_start(struct vop_dev_common *cdev)
@@ -1352,14 +1361,17 @@ int common_dev_start(struct vop_dev_common *cdev)
 	reinit_completion(&cdev->vrd_complete);
 	reinit_completion(&cdev->vdm_complete);
 	reinit_completion(&cdev->vsd_complete);
+	reinit_completion(&cdev->init_done);
 #else
 	init_completion(&cdev->sync_desc_read);
 	init_completion(&cdev->vrd_complete);
 	init_completion(&cdev->vdm_complete);
 	init_completion(&cdev->vsd_complete);
+	init_completion(&cdev->init_done);
 #endif
 
 	cdev->feature_desc_alignment = false;
+	cdev->workers_started = false;
 
 	dev_dbg(&cdev->vdev->dev,"%s card %u, bus number %u\n",
 				__func__, card_id, bus_number);
@@ -1367,14 +1379,16 @@ int common_dev_start(struct vop_dev_common *cdev)
 	cdev->ready = VOP_DEV_READY_STATE_STARTING;
 
 	snprintf(name_task, sizeof(name_task), "vinit%u_%u", card_id, bus_number);
-	kthread_run(common_dev_init_task, cdev, name_task);
+	if (IS_ERR(kthread_run(common_dev_init_task, cdev, name_task))) {
+		dev_err(&cdev->vdev->dev, "%s cannot start %s\n", __func__, name_task);
+		complete(&cdev->init_done);
+	}
 
 	return 0;
 }
 
 void common_dev_stop(struct vop_dev_common *cdev)
 {
-	long res;
 	u8 ready_old;
 
 	if (!cdev || !cdev->ready)
@@ -1382,8 +1396,10 @@ void common_dev_stop(struct vop_dev_common *cdev)
 
 	dev_dbg(&cdev->vdev->dev, "%s stoping device\n", __func__);
 
-	ready_old = cdev->ready;
-	cdev->ready = VOP_DEV_READY_STATE_STOP;
+	/* atomic against the STARTING -> WORK step in common_dev_init_task() */
+	ready_old = xchg(&cdev->ready, VOP_DEV_READY_STATE_STOP);
+	if (ready_old == VOP_DEV_READY_STATE_STOP)
+		return;
 	wmb();
 
 	vop_kvec_buff_reset(&cdev->kvec_buff);
@@ -1392,28 +1408,32 @@ void common_dev_stop(struct vop_dev_common *cdev)
 	wake_up_all(&cdev->remap_free_queue);
 
 	/*
+	 * Wait for the vinit thread in every case: from STARTING it is still
+	 * polling the peer (100 ms steps) or setting up buffers, and it uses
+	 * cdev, which the caller frees next. It sees STOP and exits.
+	 */
+	wait_for_completion(&cdev->init_done);
+	if (ready_old == VOP_DEV_READY_STATE_STARTING && cdev->workers_started)
+		ready_old = VOP_DEV_READY_STATE_WORK;
+
+	/*
 	 * To protect that task common_dev_init_task() not started threads
 	 * in error case then code can stack on wait.
 	 * It can happens example in out of memory case.
+	 * Not interruptible: the buffers below are freed under the workers
+	 * otherwise. They poll ready every 100-500 ms.
 	*/
 	if (ready_old == VOP_DEV_READY_STATE_WORK) {
-		res = wait_for_completion_interruptible(&cdev->vrd_complete);
+		wait_for_completion(&cdev->vrd_complete);
 		dev_dbg(&cdev->vdev->dev, "vrd_finished\n");
-		if (res < 0)
-			goto end;
 		if (cdev->write_in_thread) {
-			res = wait_for_completion_interruptible(&cdev->vdm_complete);
+			wait_for_completion(&cdev->vdm_complete);
 			dev_dbg(&cdev->vdev->dev, "vdm finished\n");
-			if (res < 0)
-				goto end;
 		}
-		res = wait_for_completion_interruptible(&cdev->vsd_complete);
+		wait_for_completion(&cdev->vsd_complete);
 		dev_dbg(&cdev->vdev->dev, "vsd finished\n");
-		if (res < 0)
-			goto end;
 	}
 
-end:
 	buffer_dma_ring_deinit(cdev->buffers_ring);
 	cdev->buffers_ring = NULL;
 }
@@ -1449,6 +1469,8 @@ int common_dev_init(
 	init_completion(&cdev->vrd_complete);
 	init_completion(&cdev->vdm_complete);
 	init_completion(&cdev->vsd_complete);
+	init_completion(&cdev->init_done);
+	cdev->workers_started = false;
 
 	spin_lock_init(&cdev->vringh_rcv_lock);
 
