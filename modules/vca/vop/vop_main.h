@@ -204,6 +204,8 @@ struct vop_card_virtio_dev {
 	bool deleted;
 	struct vop_dev_common cdev;
 	struct vop_host_virtio_dev host;
+	/* module pinned while the file is open (plx87xx) */
+	struct module *hw_owner;
 };
 
 #define VOP_MAX_VRINGS 4

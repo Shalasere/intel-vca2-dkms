@@ -28,6 +28,7 @@
 #include <linux/time.h>
 #include <linux/jiffies.h>
 #include <asm/uaccess.h>
+#include "../include/vca_hw_owner.h"
 
 #include "../vca_virtio/uapi/vca_virtio_net.h"
 #include "../vca_device/vca_device.h"
@@ -1136,10 +1137,18 @@ static int vop_open(struct inode *inode, struct file *f)
 	struct vop_card_virtio_dev *vdev;
 	struct vop_info *vi = container_of(f->private_data,
 		struct vop_info, miscdev);
+	struct module *owner;
 
 	vdev = kzalloc(sizeof(*vdev), GFP_KERNEL);
 	if (!vdev)
 		return -ENOMEM;
+	/* pin plx87xx while the file is open: rmmod plx87xx returns EBUSY */
+	owner = vca_get_hw_owner(vi->vpdev->dev.parent);
+	if (IS_ERR(owner)) {
+		kfree(vdev);
+		return PTR_ERR(owner);
+	}
+	vdev->hw_owner = owner;
 	vdev->vi = vi;
 	mutex_init(&vdev->vdev_mutex);
 	f->private_data = vdev;
@@ -1168,6 +1177,7 @@ static int vop_release(struct inode *inode, struct file *f)
 {
 	struct vop_card_virtio_dev *vdev = f->private_data, *vdev_tmp;
 	struct vop_info *vi = vdev->vi;
+	struct module *owner = vdev->hw_owner;
 	struct list_head *pos, *tmp;
 	bool found = false;
 
@@ -1192,6 +1202,7 @@ unlock:
 		wait_for_completion_interruptible(&vdev->destroy);
 	f->private_data = NULL;
 	kfree(vdev);
+	module_put(owner);
 	return 0;
 }
 

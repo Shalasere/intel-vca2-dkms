@@ -30,6 +30,7 @@
 #include "vca_csm_main.h"
 #include "vca_csm_ioctl.h"
 #include "../include/vca_ioctl_impl.h"
+#include "../include/vca_hw_owner.h"
 
 /*
  * Head entry for the doubly linked vca_csm_device list
@@ -58,7 +59,11 @@ int vca_csm_start(struct vca_csm_device *cdev)
 	int rc = 0;
 
 	mutex_lock(&cdev->vca_csm_mutex);
-	rc = cdev->hw_ops->start(cdev, cdev->index);
+	/* after remove's stop nobody would unregister the vop device */
+	if (cdev->dying)
+		rc = -ENODEV;
+	else
+		rc = cdev->hw_ops->start(cdev, cdev->index);
 	mutex_unlock(&cdev->vca_csm_mutex);
 	return rc;
 }
@@ -113,7 +118,7 @@ static long vca_cpu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	int rc = 0;
 	void __user *argp = (void __user *)arg;
 	struct vca_csm_device *cdev =  f->private_data;
-	if (!cdev) {
+	if (!cdev || READ_ONCE(cdev->dying)) {
 		rc = -ENODEV;
 		goto finish;
 	}
@@ -316,20 +321,47 @@ static int vca_cpu_open(struct inode *inode, struct file *f)
 {
 	int minor = iminor(inode);
 	struct vca_csm_device * cdev;
+	struct vca_csm_device * found = NULL;
+	struct module *owner = NULL;
 
 	mutex_lock(&vca_csm_mtx);
 	list_for_each_entry(cdev, &vca_csm_list, list) {
-		if (cdev->index == minor)
+		if (cdev->index == minor) {
+			found = cdev;
 			break;
+		}
+	}
+	/*
+	 * Still on the list, so still bound: pin plx87xx (rmmod plx87xx then
+	 * returns EBUSY) and the device (ioctls after removal see dying).
+	 */
+	if (found) {
+		owner = vca_get_hw_owner(found->dev.parent);
+		if (IS_ERR(owner)) {
+			found = NULL;
+		} else {
+			found->hw_owner = owner;
+			get_device(&found->dev);
+		}
 	}
 	mutex_unlock(&vca_csm_mtx);
 
-	f->private_data = cdev;
+	/* no match: the loop cursor is not a device (F18) */
+	if (!found)
+		return -ENODEV;
+
+	f->private_data = found;
 
 	return 0;
 }
 static int vca_cpu_release(struct inode *inode, struct file *f)
 {
+	struct vca_csm_device *cdev = f->private_data;
+
+	if (cdev) {
+		module_put(cdev->hw_owner);
+		put_device(&cdev->dev);
+	}
 	return 0;
 }
 
@@ -352,6 +384,7 @@ static int vca_csm_driver_probe(struct vca_csm_device *cdev)
 
 	mutex_init(&cdev->vca_csm_mutex);
 	mutex_init(&cdev->vca_csm_host_mutex);
+	cdev->dying = false;
 
 	vca_csm_sysfs_init(cdev);
 
@@ -398,6 +431,10 @@ static void vca_csm_driver_remove(struct vca_csm_device *cdev)
 	mutex_unlock(&vca_csm_mtx);
 
 	cdev_del(cdev->chdev);
+	/* stop for good: a CSM_START racing this cannot start vop again */
+	mutex_lock(&cdev->vca_csm_mutex);
+	cdev->dying = true;
+	mutex_unlock(&cdev->vca_csm_mutex);
 	vca_csm_stop(cdev, false);
 	device_destroy(g_vca_csm_class, MKDEV(MAJOR(g_vca_csm_devno), cdev->index));
 }

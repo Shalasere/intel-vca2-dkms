@@ -39,6 +39,7 @@
 #include "vcablk_bcknd_disk.h"
 #include "vcablk_bcknd_ioctl.h"
 #include "vcablk_bcknd_media.h"
+#include "../../include/vca_hw_owner.h"
 
 MODULE_LICENSE("GPL");
 
@@ -57,8 +58,35 @@ int vcablk_bcknd_add_to_devpage(struct vcablk_bcknd_dev *bdev,
 		struct vcablk_dev_page *dev_page,
 		struct vcablk_bcknd_disk *bckd);
 
+/*
+ * Module pinned by open files: the driver behind hw_ops (plx87xx), the same
+ * for every backend device. Kept here rather than in bdev, which is freed
+ * when its device is removed.
+ */
+static struct module *vcablk_bcknd_hw_owner;
+
+/* an open file pins plx87xx: rmmod plx87xx returns EBUSY */
+static int vcablk_bcknd_open(struct inode *inode, struct file *file)
+{
+	struct vcablk_bcknd_dev *bdev = container_of(file->private_data,
+		struct vcablk_bcknd_dev, mdev);
+	struct module *owner = vca_get_hw_owner(bdev->mdev.parent);
+
+	if (IS_ERR(owner))
+		return PTR_ERR(owner);
+	vcablk_bcknd_hw_owner = owner;
+	return nonseekable_open(inode, file);
+}
+
+static int vcablk_bcknd_release(struct inode *inode, struct file *file)
+{
+	module_put(vcablk_bcknd_hw_owner);
+	return 0;
+}
+
 static const struct file_operations bcknd_ctl_fops = {
-	.open		= nonseekable_open,
+	.open		= vcablk_bcknd_open,
+	.release	= vcablk_bcknd_release,
 	.unlocked_ioctl	= vcablk_bcknd_ioctl,
 	.compat_ioctl	= vcablk_bcknd_ioctl,
 	.owner		= THIS_MODULE,

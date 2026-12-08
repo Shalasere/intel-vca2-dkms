@@ -72,6 +72,11 @@ struct vca_csm_device {
 	u64 net_config_va;
 	u64 net_config_windows_va;
 	u64 sys_config_va;
+
+	/* vca_csm driver: remove has started, CSM_START and ioctls fail */
+	bool dying;
+	/* vca_csm driver: module pinned by each open file (plx87xx) */
+	struct module *hw_owner;
 };
 
 /**

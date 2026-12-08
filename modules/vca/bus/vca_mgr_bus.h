@@ -62,6 +62,8 @@ struct vca_mgr_device {
 	wait_queue_head_t threads_wq;
 	/* vca_mgr driver: remove has started, ioctls fail with -ENODEV */
 	bool dying;
+	/* vca_mgr driver: module pinned by each open file (plx87xx) */
+	struct module *hw_owner;
 };
 
 /**

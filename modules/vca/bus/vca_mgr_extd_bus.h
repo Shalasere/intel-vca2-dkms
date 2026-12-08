@@ -54,6 +54,8 @@ struct vca_mgr_extd_device {
 	int index;
 
 	struct completion cpu_threads_compl;
+	/* vca_mgr_extd driver: module pinned by each open file (plx87xx) */
+	struct module *hw_owner;
 };
 
 /**

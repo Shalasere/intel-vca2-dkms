@@ -30,15 +30,30 @@
 #include "vca_mgr_extd_ioctl.h"
 #include "../plx87xx/plx_device.h"
 #include "../include/vca_ioctl_impl.h"
+#include "../include/vca_hw_owner.h"
 
 
+/* an open file pins plx87xx: rmmod plx87xx returns EBUSY */
 static int vca_mgr_extd_open(struct inode *inode, struct file *f)
 {
+	struct vca_mgr_extd_device *vca_dev = container_of(f->private_data,
+		struct vca_mgr_extd_device, misc_dev);
+	struct module *owner = vca_get_hw_owner(vca_dev->dev.parent);
+
+	if (IS_ERR(owner))
+		return PTR_ERR(owner);
+	vca_dev->hw_owner = owner;
+	get_device(&vca_dev->dev);
 	return 0;
 }
 
 static int vca_mgr_extd_release(struct inode *inode, struct file *f)
 {
+	struct vca_mgr_extd_device *vca_dev = container_of(f->private_data,
+		struct vca_mgr_extd_device, misc_dev);
+
+	module_put(vca_dev->hw_owner);
+	put_device(&vca_dev->dev);
 	return 0;
 }
 

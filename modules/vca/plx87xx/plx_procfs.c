@@ -23,6 +23,7 @@
 #include <linux/poll.h>
 #include <linux/wait.h>
 #include <linux/uaccess.h>
+#include <linux/module.h>
 
 static DECLARE_WAIT_QUEUE_HEAD( queue);
 static volatile bool pollin;
@@ -43,13 +44,21 @@ static __poll_t poll(struct file *file, poll_table *table)
 }
 
 
+/*
+ * proc_ops has no owner and the poll wait queue is in this module: an open
+ * file (vcactld) pins plx87xx, so rmmod returns EBUSY instead of freeing the
+ * queue under a poller.
+ */
 static int open(struct inode *inode, struct file *file)
 {
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
 	if(!singleOpen)
 	{
 		singleOpen= true;
 		return 0;
 	}
+	module_put(THIS_MODULE);
 	return -EBUSY;
 }
 
@@ -57,6 +66,7 @@ static int open(struct inode *inode, struct file *file)
 static int release(struct inode* i, struct file* f)
 {
 	singleOpen= false;
+	module_put(THIS_MODULE);
 	return 0;
 }
 

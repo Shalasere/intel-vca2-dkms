@@ -43,6 +43,7 @@ vca/common/vca_dev_common.h
 vca/common/vca_dev.h
 vca/common/vca_common.h
 vca/include/vca_ioctl_impl.h
+vca/include/vca_hw_owner.h
 vca/vca_device/vca_device.h
 vca/plx87xx/plx_main.c
 vca/plx87xx/plx_boot.c
