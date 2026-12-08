@@ -103,25 +103,37 @@ media_transfer_file(struct vcablk_media *media, unsigned long sector,
 	struct file *file = media->data.file;
 	unsigned long offset = sector << SECTOR_SHIFT;
 	unsigned long nbytes = nsect << SECTOR_SHIFT;
-	ssize_t nbytesdone;
+	unsigned long done = 0;
+	ssize_t ret;
 
 	if ((offset + nbytes) > media->size_bytes) {
 		pr_notice("Beyond-end write (%ld %ld)\n", offset, nbytes);
 		return -EIO;
 	}
 
-	if (write) {
-		if (media->read_only)
-			return -EACCES;
+	if (write && media->read_only)
+		return -EACCES;
 
-		nbytesdone = file_write(file, offset, buffer, nbytes);
-	} else {
-		nbytesdone = file_read(file, offset, buffer, nbytes);
-	}
-
-	if (!likely(nbytes == nbytesdone)) {
-		pr_warn("%s: %s ERROR nbytes %lu nbytesdone %li\n",
-				media->file_path, __func__, nbytes, nbytesdone);
+	/*
+	 * A short transfer with progress is legal: continue it. An error, or
+	 * no progress (EOF of a file shorter than the disk, no space), fails
+	 * the request instead of completing it with stale/missing data.
+	 */
+	while (done < nbytes) {
+		if (write)
+			ret = file_write(file, offset + done, buffer + done,
+					nbytes - done);
+		else
+			ret = file_read(file, offset + done, buffer + done,
+					nbytes - done);
+		if (ret <= 0) {
+			pr_err_ratelimited("%s: %s %s ERROR offset %lu nbytes %lu "
+					"done %lu ret %zd\n", media->file_path,
+					__func__, write ? "write" : "read",
+					offset, nbytes, done, ret);
+			return ret < 0 ? (int)ret : -EIO;
+		}
+		done += ret;
 	}
 
 	return 0;

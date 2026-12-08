@@ -41,6 +41,31 @@
 #include "../vcablk/vcablk_pool.h"
 
 //#define BLOCKIO_FORCE_MEMCPY
+/*
+ * BLOCKIO_FORCE_DMA_SYNC stays a compile-time switch (on). The asynchronous
+ * path (#else branch in vcablk_bcknd_transfer_device()) is not safe to offer
+ * as a module parameter yet. Before it can be:
+ *  - DMA errors are not reported: vcablk_bcknd_dma_async() sets
+ *    tx->callback, not callback_result, and plx87xx_dma calls callbacks
+ *    without a result, so a failed copy completes the request with ret 0
+ *    (silent corruption). Needs callback_result support in plx87xx_dma and
+ *    a check in vca_bcknd_callback_dma().
+ *  - On a mid-request error vcablk_bcknd_transfer() iounmaps the node
+ *    window while earlier chunks of that request may still be in flight;
+ *    the A-LUT entry can be reused for another mapping under a running DMA.
+ *    It must wait for (or count) outstanding chunks before unmapping.
+ *  - vcablk_bcknd_buffer_deinit() clears tx->callback without
+ *    synchronising with plx_dma_cleanup(), which may be calling it.
+ *  - The same channel is used by read_remote(); plx_dma_cleanup() runs
+ *    callbacks from prep/tx_status, i.e. inside read_remote() with
+ *    plx87xx locks held. vca_bcknd_callback_dma() is atomic-safe today
+ *    (iounmap uses a spinlock, then only enqueue + wake_up) and must stay
+ *    so: no read_remote, send_resp_lock or media I/O may move into it.
+ *  - transfer_ring is a lock-free single-producer ring. In sync mode the
+ *    only producer is the request thread; with async DMA the callback
+ *    (DMA cleanup context) and vcablk_bcknd_discard_transfer() (request
+ *    thread) would both produce: needs a spinlock around the enqueue.
+ */
 #define BLOCKIO_FORCE_DMA_SYNC
 
 #define VCABLK_MAX_TRANSFERS_PER_REQUEST	256
@@ -65,6 +90,9 @@
  */
 #define VCABLK_TRANSFER_RING_SIZE		16
 
+/* completions held back while the frontend's completion ring is full */
+#define VCABLK_RESP_BACKLOG		64
+
 #define TIMEOUT_POOL_POP_MS		30000 /* quite huge because of disk over network could be used */
 #define TIMEOUT_END_THREADS_MS		10000
 
@@ -85,6 +113,7 @@ typedef struct {
 	unsigned long nsec;
 	void *remapped;
 	int response_cookie;
+	u32 req_seq; /* vcablk_bcknd_disk::request_seq of the owning request */
 	bool is_write;
 	bool do_flush;
 } callback_param_t;
@@ -124,6 +153,19 @@ struct vcablk_bcknd_disk {
 
 	struct mutex send_resp_lock; /* vcablk_bcknd_disk_send_response lock */
 	__u16 completion_last_add; /* host copy: the backend is the only writer */
+	/* under send_resp_lock: completions not yet in the completion ring */
+	struct {
+		__u16 cookie;
+		__s8 ret;
+	} resp_backlog[VCABLK_RESP_BACKLOG];
+	unsigned int resp_backlog_n;
+	bool resp_stalled;	/* ring was full for 2 s; logged once */
+
+	/* request thread only */
+	u32 request_seq;
+	/* completion context only (transfer thread, or inline for memcpy) */
+	u32 pending_err_seq;
+	int pending_err;	/* first error of a chunk of request pending_err_seq */
 	atomic_t request_pending; /* set by the request doorbell */
 
 	/* Access to front page */
@@ -222,52 +264,128 @@ error:
 	return -EIO;
 }
 
+/*
+ * Move queued completions into the frontend's completion ring, oldest
+ * first, while it has room. With @wait, sleep up to ~2 s for room.
+ * Caller holds send_resp_lock. Returns the number still queued.
+ */
+static unsigned int
+vcablk_bcknd_disk_flush_responses_locked(struct vcablk_bcknd_disk *bckd,
+		bool wait)
+{
+	struct vcablk_ring *completion_ring = (struct vcablk_ring *)bckd->completion_ring;
+	__u16 num_elems = bckd->completion_ring_num_elems;
+	__u16 last_add = bckd->completion_last_add;
+	struct vcablk_completion *ack;
+	int sleep_counter = 200; /* Wait 2 seconds */
+	unsigned int sent = 0;
+	__u16 last_used;
+
+	if (!bckd->resp_backlog_n)
+		return 0;
+
+	last_used = vcablk_rd(bckd->bdev, &completion_ring->last_used);
+	while (sent < bckd->resp_backlog_n) {
+		if (VCA_RB_BUFF_FULL(last_add, last_used, num_elems)) {
+			/* the cached index may be stale: look again */
+			last_used = vcablk_rd(bckd->bdev, &completion_ring->last_used);
+			if (VCA_RB_BUFF_FULL(last_add, last_used, num_elems)) {
+				if (!wait || --sleep_counter <= 0)
+					break;
+				msleep(10);
+				continue;
+			}
+		}
+
+		pr_debug("%s:  cookie %u, ret %i \n", __func__,
+				bckd->resp_backlog[sent].cookie,
+				bckd->resp_backlog[sent].ret);
+
+		ack = VCABLK_RB_GET_COMPLETION(last_add, num_elems, completion_ring->elems);
+		/* Write to ACK buffer */
+		iowrite8(bckd->resp_backlog[sent].ret, &ack->ret);
+		iowrite16(bckd->resp_backlog[sent].cookie, &ack->cookie);
+		wmb();
+		last_add = VCA_RB_COUNTER_ADD(last_add, 1, num_elems);
+		iowrite16(last_add, &completion_ring->last_add);
+		bckd->completion_last_add = last_add;
+		wmb();
+		++sent;
+	}
+
+	if (sent) {
+		bckd->resp_backlog_n -= sent;
+		memmove(bckd->resp_backlog, bckd->resp_backlog + sent,
+				bckd->resp_backlog_n * sizeof(bckd->resp_backlog[0]));
+		/* Send IRQ done */
+		bckd->hw_ops->send_intr(bckd->bdev->mdev.parent, bckd->done_db);
+	}
+
+	if (bckd->resp_backlog_n && !bckd->resp_stalled) {
+		bckd->resp_stalled = true;
+		pr_err("%s: disk %i: completion ring full for 2 s (num_elems %u "
+				"last_add %u last_used %u), %u completion(s) deferred\n",
+				__func__, bckd->bcknd_id, num_elems, last_add,
+				last_used, bckd->resp_backlog_n);
+	} else if (!bckd->resp_backlog_n && bckd->resp_stalled) {
+		bckd->resp_stalled = false;
+		pr_info("%s: disk %i: completion ring drained, deferred "
+				"completions delivered\n", __func__, bckd->bcknd_id);
+	}
+
+	return bckd->resp_backlog_n;
+}
+
+/* Retry deferred completions without waiting (request thread, periodic). */
+static void
+vcablk_bcknd_disk_flush_responses(struct vcablk_bcknd_disk *bckd)
+{
+	if (!READ_ONCE(bckd->resp_backlog_n))
+		return;
+	mutex_lock(&bckd->send_resp_lock);
+	vcablk_bcknd_disk_flush_responses_locked(bckd, false);
+	mutex_unlock(&bckd->send_resp_lock);
+}
+
+/*
+ * Queue a completion for @cookie and push it to the frontend. If the
+ * completion ring stays full (frontend not draining), the completion is kept
+ * and delivered later, in order, instead of being lost. Returns -EIO only if
+ * the completion had to be dropped (backlog full).
+ */
 static int
 vcablk_bcknd_disk_send_response(struct vcablk_bcknd_disk *bckd,
 		__u16 cookie, int ret)
 {
-	struct vcablk_ring *completion_ring = (struct vcablk_ring *)bckd->completion_ring;
-	__u16 last_add;
-	struct vcablk_completion *ack;
-	int sleep_counter = 200; /* Wait 2 seconds */
 	int err = 0;
-	__u16 last_used;
+
+	/* the wire field is __s8: never let an errno truncate to 0 (success) */
+	if (ret < S8_MIN || ret > S8_MAX)
+		ret = -EIO;
 
 	/*
 	 * Reading the peer's ring index may sleep (see vcablk_rd()), and this
 	 * function sleeps while the ring is full anyway: a mutex, not a spinlock.
 	 */
 	mutex_lock(&bckd->send_resp_lock);
-	last_add = bckd->completion_last_add;
 
-	while (VCA_RB_BUFF_FULL(last_add,
-			(last_used = vcablk_rd(bckd->bdev, &completion_ring->last_used)),
-			bckd->completion_ring_num_elems)) {
-		if (--sleep_counter <= 0) {
-			printk(KERN_ERR "%s: ERROR Timeout Ack ring full! cookie %u, ret %i "
-					"num_elems %u completion_ring->last_add %u last_use %u last_add %u\n",
-					__func__, cookie, ret, bckd->completion_ring_num_elems, last_add,
-					last_used, last_add);
-			err = -EIO;
-			goto exit;
-		}
-		msleep(10);
+	if (bckd->resp_backlog_n >= VCABLK_RESP_BACKLOG)
+		vcablk_bcknd_disk_flush_responses_locked(bckd, false);
+
+	if (bckd->resp_backlog_n >= VCABLK_RESP_BACKLOG) {
+		pr_err_ratelimited("%s: disk %i: completion backlog full, "
+				"DROPPING completion cookie %u ret %i\n",
+				__func__, bckd->bcknd_id, cookie, ret);
+		err = -EIO;
+		goto exit;
 	}
 
-	pr_debug("%s:  cookie %u, ret %i \n", __func__, cookie, ret);
+	bckd->resp_backlog[bckd->resp_backlog_n].cookie = cookie;
+	bckd->resp_backlog[bckd->resp_backlog_n].ret = (__s8)ret;
+	++bckd->resp_backlog_n;
 
-	ack = VCABLK_RB_GET_COMPLETION(last_add, bckd->completion_ring_num_elems, completion_ring->elems);
-	/* Write to ACK buffer */
-	iowrite8((__s8)ret, &ack->ret);
-	iowrite16(cookie, &ack->cookie);
-	wmb();
-	last_add = VCA_RB_COUNTER_ADD(last_add, 1, bckd->completion_ring_num_elems);
-	iowrite16(last_add, &completion_ring->last_add);
-	bckd->completion_last_add = last_add;
-	wmb();
-
-	/* Send IRQ done */
-	bckd->hw_ops->send_intr(bckd->bdev->mdev.parent, bckd->done_db);
+	/* once stalled, do not block every caller for another 2 s */
+	vcablk_bcknd_disk_flush_responses_locked(bckd, !bckd->resp_stalled);
 
 exit:
 	mutex_unlock(&bckd->send_resp_lock);
@@ -287,12 +405,28 @@ static void vca_bcknd_complete_transfer(transfer_parameters_t *dma_args)
 
 	if (data->is_write) {
 		err = vcablk_media_transfer(data->bckd->media, data->sector, data->nsec, buffer->buffer, 1);
-		if (err)
-			printk(KERN_ERR "%s: Can not write data buffer, after DMA write: sector: %lu",
-				__func__, data->sector);
+		if (err) {
+			printk(KERN_ERR "%s: Can not write data buffer, after DMA write: sector: %lu err %d",
+				__func__, data->sector, err);
+			/*
+			 * Only the last chunk of a request sends the completion:
+			 * remember the first error of the earlier ones for it.
+			 * Chunks complete in submission order (one ring, one
+			 * consumer), so a different seq means a new request.
+			 */
+			if (!data->bckd->pending_err ||
+			    data->bckd->pending_err_seq != data->req_seq) {
+				data->bckd->pending_err = err;
+				data->bckd->pending_err_seq = data->req_seq;
+			}
+		}
 	}
 
 	if (data->response_cookie >= 0) {
+		if (!err && data->bckd->pending_err &&
+		    data->bckd->pending_err_seq == data->req_seq)
+			err = data->bckd->pending_err;
+		data->bckd->pending_err = 0;
 		/* TODO: consider proper flush, not just sync */
 		if (!err && data->do_flush)
 			err = vcablk_media_sync(data->bckd->media);
@@ -342,6 +476,21 @@ static void vca_bcknd_callback_dma(void *arg)
 	WRITE_ONCE(ring->last_add, VCA_RB_COUNTER_ADD(last_add, 1, size));
 	wake_up(&bckd->transfer_wq);
 	pr_debug("%s: enqueued\n", __func__);
+}
+
+/*
+ * Give back a transfer buffer that was taken from the pool but never reached
+ * the DMA callback. vcablk_pool is lock-free with a single producer (the
+ * completion path), so return it through that path as a no-op chunk rather
+ * than pushing it from the request thread.
+ */
+static void vcablk_bcknd_discard_transfer(transfer_parameters_t *transfer_params)
+{
+	transfer_params->callback_param.response_cookie = -1;
+	transfer_params->callback_param.remapped = NULL;
+	transfer_params->callback_param.is_write = false;
+	transfer_params->callback_param.do_flush = false;
+	vca_bcknd_callback_dma(transfer_params);
 }
 
 static transfer_parameters_t
@@ -417,6 +566,9 @@ vcablk_bcknd_transfer_device(struct vcablk_bcknd_disk *bckd,
 
 		if (!ret) {
 			vca_bcknd_callback_dma(transfer_params);
+		} else if (ret > 0) {
+			/* dma_sync_wait() status (DMA_ERROR...), not an errno */
+			ret = -EIO;
 		}
 #else /* BLOCKIO_FORCE_DMA_SYNC */
 		/* DMA ASYNC */
@@ -493,6 +645,7 @@ static int vcablk_bcknd_transfer(struct vcablk_bcknd_disk *bckd,
 			transfer_params->callback_param.do_flush = false;
 		}
 		transfer_params->callback_param.bckd = bckd;
+		transfer_params->callback_param.req_seq = bckd->request_seq;
 		transfer_params->callback_param.sector = sector;
 		transfer_params->callback_param.nsec = nsec;
 		transfer_params->callback_param.is_write = write;
@@ -507,6 +660,7 @@ static int vcablk_bcknd_transfer(struct vcablk_bcknd_disk *bckd,
 					transfer_params->buffer.buffer, write);
 			if (ret) {
 				printk(KERN_ERR "%s: error in vcablk_media_transfer: %d", __func__, ret);
+				vcablk_bcknd_discard_transfer(transfer_params);
 				break;
 			}
 		}
@@ -518,6 +672,8 @@ static int vcablk_bcknd_transfer(struct vcablk_bcknd_disk *bckd,
 			printk(KERN_ERR "%s: DMA transfer error %i Backend %i "
 					"response_cookie %i.\n",
 					__func__, ret, bckd->bcknd_id, response_cookie);
+			/* the callback was not called: give the buffer back */
+			vcablk_bcknd_discard_transfer(transfer_params);
 			break;
 		}
 
@@ -682,6 +838,8 @@ vcablk_bcknd_disk_request(struct vcablk_bcknd_disk *bckd,
 		goto send_response;
 
 	write = (req_type == REQUEST_WRITE);
+	/* tags this request's chunks for error accumulation in completion */
+	++bckd->request_seq;
 
 	pr_debug("%s: cookie %u, requests %i, sector %lu, sectors %lu,"
 				" req_type %i, syncb %i, synca %i\n", __func__, req_cookie, size,
@@ -739,27 +897,85 @@ send_response:
 	return err;
 }
 
+/*
+ * Copy @n request ring entries starting at counter @first into @dst, with one
+ * read_remote() per contiguous span (two if the span wraps). @n <= ring size.
+ */
+static int
+vcablk_bcknd_disk_read_requests(struct vcablk_bcknd_disk *bckd,
+		struct vcablk_request *dst, __u16 first, unsigned int n)
+{
+	struct vcablk_ring *ring_req = bckd->request_ring;
+	unsigned int nums = bckd->request_ring_nums;
+	unsigned int idx = VCA_RB_COUNTER_TO_IDX(first, nums);
+	unsigned int n1 = min(n, nums - idx);
+	int err;
+
+	err = bckd->hw_ops->read_remote(bckd->bdev->mdev.parent,
+			VCABLK_RB_GET_REQUEST(first, nums, ring_req->elems),
+			dst, n1 * sizeof(struct vcablk_request));
+	if (!err && n > n1)
+		err = bckd->hw_ops->read_remote(bckd->bdev->mdev.parent,
+				VCABLK_RB_GET_REQUEST(0, nums, ring_req->elems),
+				dst + n1, (n - n1) * sizeof(struct vcablk_request));
+	rmb();
+	return err;
+}
+
 /* Get next single request form requests ring.
- * RETURN: Number of elements in request, if not request then return 0*/
+ * RETURN: Number of elements in request, if not request then return 0.
+ * Returns 0 without consuming anything if the ring cannot be read. */
 static __u16
 vcablk_bcknd_disk_get_next_request(struct vcablk_bcknd_disk *bckd,
 		struct vcablk_request *request_buff, __u16 last_add)
 {
-	struct vcablk_ring *ring_req = bckd->request_ring;
 	__u16 size = 0;
 	__u16 last_used = bckd->request_last_used;
 	__u16 cookie = 0;
+	unsigned int nums = bckd->request_ring_nums;
+	/* fetched entries are at request_buff[batch_base + 0..batch_len-1] */
+	unsigned int batch_base = 0, batch_pos = 0, batch_len = 0;
 
 	if (last_used != last_add) {
 		for (;last_used != last_add && size < VCABLK_MAX_PARTS_PER_REQUEST;
 			last_used = VCA_RB_COUNTER_ADD(last_used, 1, bckd->request_ring_nums)) {
 
-			/* Copy remote request to local buffer. */
-			struct vcablk_request *request_remote = VCABLK_RB_GET_REQUEST(last_used, bckd->request_ring_nums, ring_req->elems);
 			struct vcablk_request *request_local = request_buff + size;
-			bckd->hw_ops->read_remote(bckd->bdev->mdev.parent, request_remote,
-					request_local, sizeof(struct vcablk_request));
-			rmb();
+
+			if (batch_pos == batch_len) {
+				/*
+				 * Fetch everything this call may still consume
+				 * into request_buff[size...]. size grows by at
+				 * most one per entry, so it cannot pass the
+				 * limit inside a batch. Leading cookie-0
+				 * entries do not count towards the limit, so
+				 * after skipping some another batch may follow.
+				 * avail is the number of steps until last_used
+				 * == last_add, as the loop condition sees it
+				 * (also for out-of-range peer indices).
+				 */
+				unsigned int mask = (nums << 1) - 1;
+				unsigned int avail = (last_add - last_used) & mask;
+
+				if (last_add > mask)
+					avail = UINT_MAX; /* never equal */
+				else if (!avail)
+					avail = nums << 1;
+				batch_len = min3(avail, nums,
+					(unsigned int)(VCABLK_MAX_PARTS_PER_REQUEST - size));
+				batch_base = size;
+				batch_pos = 0;
+				if (vcablk_bcknd_disk_read_requests(bckd,
+						request_local, last_used, batch_len)) {
+					pr_err_ratelimited("%s: disk %i: cannot read "
+						"request ring\n", __func__, bckd->bcknd_id);
+					return 0;
+				}
+			}
+			/* compact over skipped (leading cookie-0) entries */
+			if (batch_base + batch_pos != size)
+				*request_local = request_buff[batch_base + batch_pos];
+			++batch_pos;
 
 			if (!cookie) {
 				/* New cookie */
@@ -818,14 +1034,21 @@ vcablk_bcknd_disk_make_request_thread(void *data)
 		 * to not stack on queue.Can not pool on ring_req->last_add and finish
 		 * all incoming requests, to avoid OS report: lock CPU.
 		 * */
+		/* completions deferred while the frontend's ring was full */
+		vcablk_bcknd_disk_flush_responses(bckd);
+
 		last_add = vcablk_rd(bckd->bdev, &ring_req->last_add);
 		if (bckd->bdev->peer_read_failed)
 			continue;	/* stop servicing: last_add is 0, not data */
 		while (last_add != bckd->request_last_used && !kthread_should_stop()) {
+			__u16 prev_used = bckd->request_last_used;
+
 			request_size = vcablk_bcknd_disk_get_next_request(bckd,
 					request_buff, last_add);
 			if (request_size)
 				vcablk_bcknd_disk_request(bckd, request_buff, request_size);
+			else if (bckd->request_last_used == prev_used)
+				break;	/* ring read failed: retry on next wakeup */
 		}
 	}
 
@@ -940,6 +1163,10 @@ vcablk_bcknd_disk_stop(struct vcablk_bcknd_disk *bckd)
 	pr_debug("%s stop %i\n", __func__, bckd->bcknd_id);
 
 	vcablk_bcknd_disk_end_threads(bckd);
+
+	if (bckd->resp_backlog_n)
+		pr_err("%s: disk %i: %u deferred completion(s) not delivered\n",
+				__func__, bckd->bcknd_id, bckd->resp_backlog_n);
 
 	if (bckd->request_db >= 0) {
 		bckd->hw_ops->free_irq(bckd->bdev->mdev.parent, bckd->request_irq, bckd);
@@ -1191,6 +1418,10 @@ vcablk_bcknd_disk_start(struct vcablk_bcknd_disk *bckd, int done_db,
 		err = -EIO;
 		goto err;
 	}
+	/* nothing from a previous frontend instance may be delivered */
+	bckd->resp_backlog_n = 0;
+	bckd->resp_stalled = false;
+	bckd->pending_err = 0;
 	/* requests queued before the doorbell is registered */
 	atomic_set(&bckd->request_pending, 1);
 
