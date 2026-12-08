@@ -31,7 +31,13 @@ for n in $NODES; do
 	for o in $(seq 0 2); do
 		[ "$o" != "$n" ] && [ "$(state "$o")" != power_off ] && v pwrbtn-long 0 "$o" >/dev/null
 	done
-	[ "$(state "$n")" = power_off ] && v pwrbtn-short 0 "$n" >/dev/null
+	# Off nodes read "power_off" after a button event, but "bios_down" with the
+	# link down when the driver was loaded with boot_power_on=0.
+	if [ "$(state "$n")" = power_off ] ||
+	   { [ "$(state "$n")" = bios_down ] && [ "$(cat /sys/class/vca/vca0$n/link_state 2>/dev/null)" = down ] &&
+	     sleep 15 && [ "$(state "$n")" = bios_down ]; }; then
+		v pwrbtn-short 0 "$n" >/dev/null
+	fi
 	wait_state "$n" bios_up 120 || fail="no bios_up after power-on"
 	if [ -z "$fail" ]; then
 		v reset 0 "$n" >/dev/null; sleep 6
