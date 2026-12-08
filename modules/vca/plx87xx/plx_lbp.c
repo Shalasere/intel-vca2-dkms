@@ -441,6 +441,7 @@ static enum vca_lbp_retval plx_lbp_send_ramdisk(struct plx_device *xdev,
 	struct plx_lbp_i7_cmd cmd_map_ramdisk;
 	void* remapped = NULL;
 	dma_addr_t chunk_dst;
+	bool dma_failed = false;
 	cmd_map_ramdisk.cmd = PLX_LBP_CMD_MAP_RAMDISK;
 	cmd_map_ramdisk.param = PLX_LBP_PARAM_BAR23;
 
@@ -536,6 +537,13 @@ static enum vca_lbp_retval plx_lbp_send_ramdisk(struct plx_device *xdev,
 #ifdef LBP_USE_DMA
 		dev_dbg(&xdev->pdev->dev, "%s Copy chunk by DMA \n", __func__);
 		err = vca_lbp_sync_dma(xdev, chunk_dst, temp_buff_da, temp_buff_size);
+		/*
+		 * After a failed or timed-out copy the descriptor may still be
+		 * live: it can read temp_buff and write through this A-LUT
+		 * window at any later time. Leak both on purpose rather than
+		 * free temp_buff or let the segment be unmapped and reused.
+		 */
+		dma_failed = err != 0;
 #else /* LBP_USE_DMA */
 		dev_dbg(&xdev->pdev->dev, "%s Copy chunk by MEMCPY \n", __func__);
 		memcpy_toio(remapped, temp_buff, temp_buff_size);
@@ -545,7 +553,8 @@ static enum vca_lbp_retval plx_lbp_send_ramdisk(struct plx_device *xdev,
 #endif /* LBP_USE_DMA */
 
 		/* unmap a-lut */
-		plx_iounmap(xdev, remapped);
+		if (!dma_failed)
+			plx_iounmap(xdev, remapped);
 		remapped = NULL;
 
 		if (err) {
@@ -559,7 +568,13 @@ static enum vca_lbp_retval plx_lbp_send_ramdisk(struct plx_device *xdev,
 	}
 
 exit:
-	dma_free_coherent(xdev->dma_ch->device->dev, temp_buff_size_orig, temp_buff, temp_buff_da);
+	if (dma_failed)
+		dev_err(&xdev->pdev->dev,
+			"%s leaking DMA buffer and A-LUT window of the failed copy\n",
+			__func__);
+	else
+		dma_free_coherent(xdev->dma_ch->device->dev, temp_buff_size_orig,
+				  temp_buff, temp_buff_da);
 exit_no_mem:
 	if (err < 0)
 		return -err;

@@ -54,16 +54,23 @@ struct vcablk_bcknd_dev
 
 	struct plx_blockio_hw_ops* hw_ops;
 	struct dma_chan *dma_ch;
+
+	/* sticky: a peer read failed, stop acting on peer memory */
+	bool peer_read_failed;
 };
+
+int vcablk_bcknd_read_remote(struct vcablk_bcknd_dev *bdev,
+		const void *src, void *dst, size_t len);
 
 /*
  * Read one field of frontend (peer) memory. The CPU cannot read the peer on
  * every host, so all reads go through hw_ops->read_remote(), which may sleep.
+ * On failure the value is 0 and bdev->peer_read_failed is set: callers that
+ * act on the value must check that flag.
  */
 #define vcablk_rd(bdev, ptr) ({						\
 	typeof(*(ptr)) __v;						\
-	(bdev)->hw_ops->read_remote((bdev)->mdev.parent, (ptr), &__v,	\
-				    sizeof(__v));			\
+	vcablk_bcknd_read_remote((bdev), (ptr), &__v, sizeof(__v));	\
 	__v; })
 
 /* backend API for lower layer (PCI or local communication) */

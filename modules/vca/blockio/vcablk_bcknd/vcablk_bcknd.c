@@ -66,6 +66,34 @@ static const struct file_operations bcknd_ctl_fops = {
 };
 
 /*
+ * Read frontend (peer) memory. On failure @dst is zeroed by read_remote and
+ * bdev->peer_read_failed is set and stays set: from then on the backend
+ * stops acting on values read from the peer. Logged once per device.
+ */
+int vcablk_bcknd_read_remote(struct vcablk_bcknd_dev *bdev,
+		const void *src, void *dst, size_t len)
+{
+	int err = bdev->hw_ops->read_remote(bdev->mdev.parent, src, dst, len);
+
+	if (err && !bdev->peer_read_failed) {
+		bdev->peer_read_failed = true;
+		pr_err("%s %s: reading frontend memory failed (%d): "
+				"backend stops servicing this frontend\n",
+				__func__, bdev->dev_name, err);
+	}
+	return err;
+}
+
+/* Ring the frontend's doorbell, unless its number could not be read. */
+static void vcablk_bcknd_notify_frontend(struct vcablk_bcknd_dev *bdev)
+{
+	int db = vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db);
+
+	if (!bdev->peer_read_failed)
+		bdev->hw_ops->send_intr(bdev->mdev.parent, db);
+}
+
+/*
  * Wait for the frontend to acknowledge a command. The ack lives in peer
  * memory and reading it may sleep, so it is polled instead of being used as
  * a wait_event() condition.
@@ -79,6 +107,8 @@ vcablk_bcknd_wait_ack(struct vcablk_bcknd_dev *bdev,
 	do {
 		if (vcablk_rd(bdev, &devp->response.command_ack))
 			return true;
+		if (bdev->peer_read_failed)
+			return false;
 		if (msleep_interruptible(20))
 			break;
 	} while (time_before(jiffies, end));
@@ -114,8 +144,7 @@ vcablk_bcknd_try_stop_frontend(struct vcablk_bcknd_dev * bdev, int disk_id, bool
 			wmb();
 			devp->command = force?CMD_STOP_FORCE:CMD_STOP_NORMAL;
 			wmb();
-			bdev->hw_ops->send_intr(bdev->mdev.parent,
-					vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
+			vcablk_bcknd_notify_frontend(bdev);
 
 			/* Wait for answer frontend stop. */
 			if (!vcablk_bcknd_wait_ack(bdev, devp)) {
@@ -170,8 +199,7 @@ vcablk_bcknd_try_destroy_frontend(struct vcablk_bcknd_dev * bdev, int disk_id)
 		wmb();
 		devp->command = CMD_DESTROY;
 		wmb();
-		bdev->hw_ops->send_intr(bdev->mdev.parent,
-				vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
+		vcablk_bcknd_notify_frontend(bdev);
 		pr_debug("%s %i %s\n", __func__, __LINE__, bdev->dev_name);
 		/* STOP ALL QUEUE */
 		if (!vcablk_bcknd_wait_ack(bdev, devp)) {
@@ -286,8 +314,7 @@ vcablk_bcknd_create(struct vcablk_bcknd_dev *bdev,
 			goto err;
 		}
 		wmb();
-		bdev->hw_ops->send_intr(bdev->mdev.parent,
-				vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
+		vcablk_bcknd_notify_frontend(bdev);
 	} else {
 		pr_err("%s %s: Wait for dev_page!!!\n", __func__, bdev->dev_name);
 	}
@@ -306,6 +333,9 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 	u64 dp_addr = bdev->hw_ops->get_dp_addr(bdev->mdev.parent, false);
 	u32 num_devices;
 
+	if (bdev->peer_read_failed)
+		return;
+
 	if (bdev->dp_addr && dp_addr != bdev->dp_addr) {
 		pr_info("%s %s: Changed physical dev paged\n", __func__, bdev->dev_name);
 		vcablk_bcknd_set_dev_page(bdev, 0);
@@ -313,6 +343,8 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 	} else if (dev_pages) {
 		if (vcablk_rd(bdev, &dev_pages->version_frontend) != VCA_BLK_VERSION ||
 			vcablk_rd(bdev, &dev_pages->valid_magic_bcknd) != VCA_BLK_BCKND_MAGIC ) {
+			if (bdev->peer_read_failed)
+				return;	/* zeroes, not an invalid page */
 			pr_err("%s %s: Dev page: INVALID 0x%p\n", __func__, bdev->dev_name, dev_pages);
 			vcablk_bcknd_set_dev_page(bdev, 0);
 			dev_pages = NULL;
@@ -342,6 +374,9 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 			destroy = vcablk_rd(bdev, &dev_pages->destroy_devpage);
 			if (destroy == DESTROY_DEV_PAGE_INIT) {
 				int ack_db = vcablk_rd(bdev, &dev_pages->notify_frontend_db);
+
+				if (bdev->peer_read_failed)
+					return;
 				pr_info("%s %s: Dev page -> DESTROY DEVPAGE=%d\n", __func__, bdev->dev_name,
 						destroy);
 				dev_pages->destroy_devpage = DESTROY_DEV_PAGE_END;
@@ -382,8 +417,8 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 		/* local snapshot; writes still go through "response" */
 		struct vcablk_device_response resp;
 
-		bdev->hw_ops->read_remote(bdev->mdev.parent, response, &resp,
-				sizeof(resp));
+		if (vcablk_bcknd_read_remote(bdev, response, &resp, sizeof(resp)))
+			return;
 
 		if (resp.command_ack) {
 			int err = resp.status;
@@ -414,8 +449,7 @@ vcablk_bcknd_ftb_work(struct work_struct *work)
 						wmb();
 						dev_pages->devs[dev_id].command = CMD_RUN;
 						wmb();
-						bdev->hw_ops->send_intr(bdev->mdev.parent,
-								vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
+						vcablk_bcknd_notify_frontend(bdev);
 					} else {
 						pr_err("%s %s: Can not create frontend device, "
 								"err: %i\n", __func__, bdev->dev_name, err);
@@ -793,8 +827,7 @@ static void vcablk_bcknd_set_dev_page(struct vcablk_bcknd_dev * bdev,
 			bdev->frontend_name);
 	if (bdev->dev_pages_remapped) {
 		bdev->dp_addr = dev_pages_phy;
-		bdev->hw_ops->send_intr(bdev->mdev.parent,
-			vcablk_rd(bdev, &bdev->dev_pages_remapped->notify_frontend_db));
+		vcablk_bcknd_notify_frontend(bdev);
 	}
 }
 

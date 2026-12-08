@@ -373,6 +373,7 @@ int vop_kvec_map_buf(
 	struct vop_peer_kvec_buf_header *hdr;
 	int ring_id;
 	unsigned buff_start_offset; /* start offset of current kvec ring */
+	int err = 0;
 
 	if (kvec_buff->remote_write_kvecs.va) {
 		dev_dbg(&vdev->dev, "%s freeing old KVEC buff mapping\n", __func__);
@@ -398,7 +399,7 @@ int vop_kvec_map_buf(
 				&hdr->idx[ring_id];
 
 		/* peer memory: the CPU cannot read it on every host */
-		vdev->hw_ops->read_remote(vdev,
+		err = err ?: vdev->hw_ops->read_remote(vdev,
 			kvec_buff->remote_write_kvecs.rings[ring_id].cnt,
 			&kvec_buff->remote_write_kvecs.rings[ring_id].last_cnt,
 			sizeof(kvec_buff->remote_write_kvecs.rings[ring_id].last_cnt));
@@ -416,12 +417,21 @@ int vop_kvec_map_buf(
 	/* used kiovs buffer */
 	spin_lock_init(&kvec_buff->remote_write_kvecs.used_ring.lock);
 	kvec_buff->remote_write_kvecs.used_ring.cnt =  &hdr->used_idx;
-	vdev->hw_ops->read_remote(vdev, kvec_buff->remote_write_kvecs.used_ring.cnt,
+	err = err ?: vdev->hw_ops->read_remote(vdev,
+			kvec_buff->remote_write_kvecs.used_ring.cnt,
 			&kvec_buff->remote_write_kvecs.used_ring.last_cnt,
 			sizeof(kvec_buff->remote_write_kvecs.used_ring.last_cnt));
 	kvec_buff->remote_write_kvecs.used_ring.num = num;
 	/* right after available kvecs rings is the used kvec ring */
 	kvec_buff->remote_write_kvecs.used_ring.buf = (struct vop_peer_used_kiov*) &hdr->buff[buff_start_offset];
+
+	if (err) {
+		/* the ring indices would be zeroes, not data: do not use them */
+		dev_err(&vdev->dev, "%s cannot read kvec ring indices (%d)\n",
+			__func__, err);
+		vop_kvec_unmap_buf(kvec_buff, vdev);
+		return err;
+	}
 
 	kvec_buff->remote_write_kvecs.mapped = true;
 

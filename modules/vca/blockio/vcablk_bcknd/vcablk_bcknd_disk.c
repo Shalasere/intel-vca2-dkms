@@ -819,6 +819,8 @@ vcablk_bcknd_disk_make_request_thread(void *data)
 		 * all incoming requests, to avoid OS report: lock CPU.
 		 * */
 		last_add = vcablk_rd(bckd->bdev, &ring_req->last_add);
+		if (bckd->bdev->peer_read_failed)
+			continue;	/* stop servicing: last_add is 0, not data */
 		while (last_add != bckd->request_last_used && !kthread_should_stop()) {
 			request_size = vcablk_bcknd_disk_get_next_request(bckd,
 					request_buff, last_add);
@@ -1185,6 +1187,10 @@ vcablk_bcknd_disk_start(struct vcablk_bcknd_disk *bckd, int done_db,
 			&bckd->request_ring->last_used);
 	bckd->completion_last_add = vcablk_rd(bckd->bdev,
 			&bckd->completion_ring->last_add);
+	if (bckd->bdev->peer_read_failed) {
+		err = -EIO;
+		goto err;
+	}
 	/* requests queued before the doorbell is registered */
 	atomic_set(&bckd->request_pending, 1);
 

@@ -135,6 +135,8 @@ struct plx_device {
 	void *remote_buf;
 	dma_addr_t remote_buf_da;
 	int remote_mode;
+	/* sticky: an engine copy failed, remote_buf is quarantined (leaked) */
+	bool remote_dma_failed;
 	struct vop_device *vpdev;
 	struct vca_csm_device *vca_csm_dev;
 	struct vca_mgr_device *vca_mgr_dev;
