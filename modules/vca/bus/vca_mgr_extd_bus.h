@@ -54,6 +54,9 @@ struct vca_mgr_extd_device {
 	int index;
 
 	struct completion cpu_threads_compl;
+	struct mutex ioctrl_mutex;
+	/* vca_mgr_extd driver: remove has started, ioctls fail with -ENODEV */
+	bool dying;
 	/* vca_mgr_extd driver: module pinned by each open file (plx87xx) */
 	struct module *hw_owner;
 };

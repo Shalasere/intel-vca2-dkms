@@ -67,6 +67,14 @@ static long vca_mgr_extd_ioctl(struct file *f,
 
 	void __user *argp = (void __user *)arg;
 
+	/* after remove the parent's drvdata (plx_device) is gone */
+	mutex_lock(&vca_dev->ioctrl_mutex);
+
+	if (vca_dev->dying) {
+		rc = -ENODEV;
+		goto finish;
+	}
+
 	switch (cmd) {
 	case VCA_UPDATE_SECONDARY_EEPROM:
 	{
@@ -115,6 +123,7 @@ static long vca_mgr_extd_ioctl(struct file *f,
 	}
 	}
 finish:
+	mutex_unlock(&vca_dev->ioctrl_mutex);
 	return rc;
 }
 
@@ -133,6 +142,8 @@ static int vca_mgr_extd_driver_probe(struct vca_mgr_extd_device *vca_dev)
 		BUILD_NUMBER ", built on " BUILD_ONDATE ".\n");
 
 	init_completion(&vca_dev->cpu_threads_compl);
+	mutex_init(&vca_dev->ioctrl_mutex);
+	vca_dev->dying = false;
 
 	mdev->minor = MISC_DYNAMIC_MINOR;
 	snprintf(vca_dev->misc_dev_name, sizeof(vca_dev->misc_dev_name),
@@ -158,6 +169,11 @@ static void vca_mgr_extd_driver_remove(struct vca_mgr_extd_device *vca_dev)
 {
 	complete_all(&vca_dev->cpu_threads_compl);
 	misc_deregister(&vca_dev->misc_dev);
+
+	/* waits for an ioctl in progress (e.g. an EEPROM update) */
+	mutex_lock(&vca_dev->ioctrl_mutex);
+	vca_dev->dying = true;
+	mutex_unlock(&vca_dev->ioctrl_mutex);
 }
 
 static struct vca_mgr_extd_device_id id_table[] = {
