@@ -48,6 +48,24 @@ static char plx_driver_name[] = "plx87xx_vca";
 
 #define LINK_WAIT_TIMEOUT 60
 
+/*
+ * boot_power_on - what to do with node power when the driver loads on a
+ * MonteVista (VCA2) card.
+ *  1 (default, historical behaviour): start the "first time boot manager"
+ *    thread, which holds (5.2 s) and then presses (0.2 s) every node's power
+ *    button and waits up to 60 s for the node link, up to three times. Nodes
+ *    that were off end up powered on (in BIOS), nodes that were up get
+ *    force-cycled, and power/reset requests are refused while it runs.
+ *  0: leave node power state alone. The GPIO defaults are still programmed,
+ *    no thread is started, and vcactl pwrbtn-short/pwrbtn-long/reset requests
+ *    are accepted as soon as the driver is loaded.
+ * ValleyVista (VCA1) cards are not affected: they are reset at load as before.
+ */
+static bool boot_power_on = true;
+module_param(boot_power_on, bool, 0444);
+MODULE_PARM_DESC(boot_power_on,
+	"MV cards: cycle node power buttons at load (1, default) or leave node power alone (0)");
+
 static const struct pci_device_id plx_pci_tbl[] = {
 	{PCI_DEVICE(PLX_PCI_VENDOR_ID_PLX, PLX_PCI_DEVICE_87A0)},
 	{PCI_DEVICE(PLX_PCI_VENDOR_ID_PLX, PLX_PCI_DEVICE_87A1)},
@@ -1040,8 +1058,13 @@ static int plx_probe(struct pci_dev *pdev,
 		}
 		else if (xdev->card_type & VCA_MV) {
 			plx_init_vca_g2_gpios(plx_contexts[xdev->card_id][0]);
-			xdev->first_time_boot_mgr = true;
-			kthread_run(plx_first_boot_mgr, (void *) xdev, "VCA first boot mgr");
+			if (boot_power_on) {
+				xdev->first_time_boot_mgr = true;
+				kthread_run(plx_first_boot_mgr, (void *) xdev, "VCA first boot mgr");
+			} else {
+				xdev->first_time_boot_mgr = false;
+				dev_info(&pdev->dev, "boot_power_on=0: node power state left unchanged\n");
+			}
 		}
 	}
 

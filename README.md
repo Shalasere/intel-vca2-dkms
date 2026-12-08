@@ -85,6 +85,27 @@ plx87xx_dma plx87xx
 
 Do not load `vca_csa` on the host.
 
+### Node power at load (`plx87xx boot_power_on`)
+
+By default, loading `plx87xx` on a VCA2 (MonteVista) card starts a "first time
+boot manager" that holds and then presses every node's power button: nodes
+that were off are powered on and sit in BIOS, nodes that were up are
+force-cycled, and for about a minute `vcactl pwrbtn-*`/`reset` requests are
+refused ("first time boot manager works in background").
+
+To leave node power alone at load:
+
+```bash
+sudo modprobe plx87xx boot_power_on=0
+# or persistently:
+echo "options plx87xx boot_power_on=0" | sudo tee /etc/modprobe.d/vca2-power.conf
+```
+
+With `boot_power_on=0` the node state is still reported (`vcactl status`,
+`/sys/class/vca/vca0*/state`), power/reset requests are accepted at once, and
+no background thread runs. The current value is in
+`/sys/module/plx87xx/parameters/boot_power_on`.
+
 ## Verify
 
 ```bash
