@@ -91,11 +91,20 @@ plx_alloc_dma(struct pci_dev *pdev, void __iomem *iobase)
  * descriptors from the previous ring's address (IOMMU fault, first copy
  * timed out), and a hung engine stayed hung. A function-level reset at probe
  * clears both; it recovered hung engines without rebooting the host.
+ * Default on for the host build only (HOST, from VCA_BUILD_ROLE=host in
+ * modules/Kbuild): it was not tried on a node's engine.
  */
+#ifdef HOST
 static bool probe_reset = true;
+#define PROBE_RESET_DEFAULT "1"
+#else
+static bool probe_reset = false;
+#define PROBE_RESET_DEFAULT "0"
+#endif
 module_param(probe_reset, bool, 0444);
 MODULE_PARM_DESC(probe_reset,
-	"Function-level reset the DMA engine when the driver binds (default 1)");
+	"Function-level reset the DMA engine when the driver binds (default "
+	PROBE_RESET_DEFAULT ")");
 
 static int
 plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
@@ -105,13 +114,28 @@ plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
 	void __iomem * const *iomap;
 
 	if (probe_reset) {
+		/*
+		 * -ENOTTY means both "no reset method" and, from pci_dev_wait(),
+		 * "reset done but the device did not come back": tell them
+		 * apart by whether a method exists (pci_reset_supported() is
+		 * not exported).
+		 */
+		bool can_reset = pdev->reset_methods[0] != 0;
+
 		/* probe runs with the device lock held */
 		rc = pci_reset_function_locked(pdev);
-		if (rc)
+		if (rc && !can_reset) {
+			/* nothing was done to the engine */
 			dev_warn(&pdev->dev,
 				 "function reset not done (%d), engine state may be stale\n", rc);
-		else
+		} else if (rc) {
+			/* reset attempted, device not back: do not program it */
+			dev_err(&pdev->dev,
+				"function reset failed (%d), not binding\n", rc);
+			goto done;
+		} else {
 			dev_info(&pdev->dev, "DMA engine function reset done\n");
+		}
 	}
 
 	rc = pcim_enable_device(pdev);
