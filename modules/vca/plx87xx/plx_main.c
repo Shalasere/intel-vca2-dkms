@@ -1301,9 +1301,37 @@ static void plx_remove(struct pci_dev *pdev)
 	plx_device_destroy(xdev);
 }
 
+/*
+ * plx_shutdown - reboot/power-off/kexec: quiesce the host endpoint, free
+ * nothing. The full remove waits for client threads (vca_mgr power/reset
+ * threads, vop workers) and for operations on the peer, any of which can
+ * hang a reboot. Here only:
+ *  1. stop the first-boot manager(s) (bounded: a hold in progress
+ *     finishes, about 6 s at most);
+ *  2. withdraw the device-page address from the scratchpads;
+ *  3. mask the doorbells and stop the endpoint mastering (no DMA, no MSI).
+ * Card (node) side: unchanged, still the full remove.
+ */
 static void plx_shutdown(struct pci_dev *pdev)
 {
-	plx_remove(pdev);
+	struct plx_device *xdev = pci_get_drvdata(pdev);
+
+	if (!xdev)
+		return;
+
+	if (xdev->link_side) {
+		plx_remove(pdev);
+		return;
+	}
+
+	dev_info(&pdev->dev, "%s entered\n", __func__);
+	xdev->removing = true;
+	plx_stop_card_boot_mgrs(xdev);
+
+	plx_set_dp_addr(xdev, 0);
+	plx_read_spad(xdev, PLX_DPLO_SPAD);	/* flush the posted writes */
+	plx_disable_interrupts(xdev);
+	pci_clear_master(pdev);
 }
 
 static struct pci_driver plx_driver = {
