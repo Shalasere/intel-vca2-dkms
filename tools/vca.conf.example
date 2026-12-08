@@ -1,0 +1,11 @@
+# /etc/vca/vca.conf - shared settings for vca-node.sh (sourced as shell)
+
+# How many nodes may be powered at once. The card's cooling only copes with
+# one; raise this only with extra airflow and vca-thermal.timer running.
+VCA_MAX_ACTIVE=1
+
+# root key for the nodes (used for a clean "poweroff" on stop)
+SSH_KEY=/home/shalasere/.ssh/id_ed25519_vcanode
+
+# seconds to wait for net_device_ready after "vcactl boot"
+BOOT_TIMEOUT=90

@@ -1,0 +1,4 @@
+# /etc/vca/node2.conf - node 2 settings for vca-node.sh (sourced as shell)
+IMAGE=/home/shalasere/vca-images/persistent/node2.vcad
+# RW or RO (passed to vcactl blockio open)
+MODE=RW

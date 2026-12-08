@@ -104,7 +104,8 @@ changed.
 vca-reload.sh [--allow-bios] [--unload-only|--load-only] [--ko-dir DIR] [--no-start] [-n] [NAME=VALUE ...]
 ```
 
-1. Prints node states; refuses unless every `/sys/class/vca/vca0*/state` is `power_off`
+1. Prints node states; refuses while a `vca-node@N` unit is active (stage 5,
+   `docs/NODE_UNITS.md`); refuses unless every `/sys/class/vca/vca0*/state` is `power_off`
    (`--allow-bios`: also `bios_up`/`bios_down`/`bios_ready`). Refuses if the stack is loaded but
    no state file exists.
 2. Stops `vca-thermal.timer`/`.service`, waits up to 20 s for any `vcactl`, stops `vcactld`

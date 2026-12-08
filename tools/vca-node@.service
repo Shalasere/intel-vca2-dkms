@@ -1,0 +1,20 @@
+[Unit]
+Description=VCA2 card 0 node %i
+Documentation=file:///usr/local/share/doc/vca/NODE_UNITS.md
+ConditionPathExists=/usr/sbin/vcactl
+After=network.target vcactld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vca-node.sh start %i
+ExecStop=/usr/local/sbin/vca-node.sh stop %i
+# start: lock 60 + power-on 120 + reset 156 + boot 90 + ping 30 + cleanup 30
+TimeoutStartSec=10min
+# stop: ssh 60 + pwrbtn-short 90 + pwrbtn-long 30, plus lock wait
+TimeoutStopSec=5min
+# SIGTERM only the script on timeout, so it can power the node off itself
+KillMode=mixed
+SyslogIdentifier=vca-node
+
+# No [Install] section: start by hand (systemctl start vca-node@1).

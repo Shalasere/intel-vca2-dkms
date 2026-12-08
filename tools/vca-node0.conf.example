@@ -1,0 +1,4 @@
+# /etc/vca/node0.conf - node 0 settings for vca-node.sh (sourced as shell)
+IMAGE=/home/shalasere/vca-images/persistent/node0-ubuntu16.04-2.3.26.vcad
+# RW or RO (passed to vcactl blockio open)
+MODE=RW

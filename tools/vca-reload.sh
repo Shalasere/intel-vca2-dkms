@@ -17,10 +17,11 @@
 # Any NAME=VALUE argument is passed to plx87xx, e.g. boot_power_on=0 (leave
 # node power alone at load; without it a VCA2 card powers every node on).
 #
-# Steps: check node states; stop vca-thermal.timer and vcactld; refuse if a
-# VCA device file is open; rmmod in dependency order (each bounded to 30 s,
-# stop at the first failure, never -f); load in the order of
-# vca2-load-modules; start vcactld and the timer; print the node states.
+# Steps: refuse if a vca-node@N unit is active; check node states; stop
+# vca-thermal.timer and vcactld; refuse if a VCA device file is open; rmmod
+# in dependency order (each bounded to 30 s, stop at the first failure, never
+# -f); load in the order of vca2-load-modules; start vcactld and the timer;
+# print the node states.
 # Safe to run again: modules that are not loaded are skipped.
 #
 # Run it from a console that does not depend on the VCA link (NanoKVM,
@@ -57,7 +58,7 @@ params=
 
 say() { echo "vca-reload: $*"; }
 die() { echo "vca-reload: ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # run CMD...: execute, or print it in dry-run mode
 run() {
@@ -155,6 +156,15 @@ check_states() {
 		return 0
 	fi
 	[ "$bad" = 0 ] || die "every node must be power_off$( [ "$allow_bios" = 1 ] && echo ' or in BIOS'); power them off first (vcactl pwrbtn-long 0 N)"
+}
+
+# vca-node@N units still active: refuse (their ExecStop would run vcactl
+# against a stack that is gone, and systemd would report nodes as running)
+check_units() {
+	command -v systemctl >/dev/null 2>&1 || return 0
+	u=$(systemctl list-units --state=active,activating,deactivating --plain \
+		--no-legend 'vca-node@*.service' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+	[ -z "$u" ] || die "node units active: $u- stop them first: systemctl stop 'vca-node@*'"
 }
 
 # ---------------------------------------------------------------- users
@@ -332,6 +342,7 @@ start_users() {
 say "node states before:"
 node_states
 if [ "$do_unload" = 1 ]; then
+	check_units
 	check_states
 	stop_users
 	check_not_open
