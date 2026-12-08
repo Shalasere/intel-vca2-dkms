@@ -46,8 +46,11 @@ REPO="${REPO:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}"
 # rd.shell console=ttyS0,115200n8.  'quiet' removed, 'nokaslr' added so the
 # kernel log can be read out of node RAM at a fixed address after a failed
 # boot; net.ifnames=0 keeps the VCA virtio NIC named eth0, which the host's
-# net_config script and Intel's udev rule depend on.
-KERNEL_CMDLINE="${KERNEL_CMDLINE:-root=/dev/vcablk0p2 crashkernel=128M rd.shell console=ttyS0,115200n8 nokaslr net.ifnames=0}"
+# net_config script and Intel's udev rule depend on.  i915.enable_guc=2 makes
+# i915 load the HuC firmware (authenticated through GuC) on the node's
+# Skylake GT4e: iHD's bitrate-controlled encode (CBR/VBR) needs HuC, while
+# constant-QP encode works without it.
+KERNEL_CMDLINE="${KERNEL_CMDLINE:-root=/dev/vcablk0p2 crashkernel=128M rd.shell console=ttyS0,115200n8 nokaslr net.ifnames=0 i915.enable_guc=2}"
 
 EXTRA_PACKAGES=(
 	linux-image-amd64 linux-headers-amd64
@@ -309,10 +312,15 @@ KVERS=$(ls "$MNT/lib/modules")
 [ "$(echo "$KVERS" | wc -l)" = 1 ] || die "expected exactly one kernel, got: $KVERS"
 KVER="$KVERS"
 log "Image kernel: $KVER"
+# GuC/HuC firmware for the node GPU (Skylake GT4e), needed by enable_guc=2.
+for fw in skl_guc skl_huc; do
+	compgen -G "$MNT/lib/firmware/i915/${fw}_*" >/dev/null ||
+		die "i915 firmware ${fw}_* missing from the image"
+done
 
 # ------------------------------------------- node DKMS package (vca2-vcass-node)
 # Same file layout as debian/rules installs for vca2-vcass-node-modules-dkms.
-log "Installing $DKMS_NAME $DKMS_VERSION and building it with DKMS"
+log "Installing $DKMS_NAME $DKMS_VERSION from $REPO ($(git -C "$REPO" describe --always --dirty 2>/dev/null || echo unknown)) and building it with DKMS"
 SRC="$MNT/usr/src/$DKMS_NAME-$DKMS_VERSION"
 mkdir -p "$SRC"
 rsync -a --delete \
@@ -448,6 +456,12 @@ for m in "${REQUIRED_MODULES[@]}"; do
 	grep -q "/$m\.ko" <<<"$INITRD_LIST" || die "initramfs lacks $m"
 done
 grep -qx 'conf/modules' <<<"$INITRD_LIST" || die "initramfs lacks conf/modules"
+# If i915 is loaded from the initramfs, its GuC/HuC firmware must be there too.
+if grep -q '/i915\.ko' <<<"$INITRD_LIST"; then
+	for fw in skl_guc skl_huc; do
+		grep -q "i915/${fw}_" <<<"$INITRD_LIST" || die "initramfs has i915 but lacks ${fw}_*"
+	done
+fi
 
 # ------------------------------------------------------------------ ESP
 log "ESP: kernel, initramfs, GRUB"
