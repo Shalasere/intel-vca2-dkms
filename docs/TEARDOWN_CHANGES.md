@@ -258,3 +258,18 @@ Branch `review-fixes`, one commit each, build-verified only (host and node, 6.12
   (including `-ENOTTY` from `pci_dev_wait()`, which is how "did not come back" is reported),
   probe fails; no reset method: warn and continue as before.
 * Test plan step 8 corrected.
+
+## 10. Hardware results (2026-12-08, compono, kernel 6.12.121)
+
+All with no kernel warning, DMAR fault or `dma_hang`:
+
+- full unload + reload, nodes off: pass (many times)
+- unbind/rebind of 08:00.0, 05:00.0, 03:00.0 one at a time (daemon stopped): pass
+- `vca-reload.sh` started 1 s into `vcactl pwrbtn-long`: waits for vcactl, then reloads: pass
+- load with `boot_power_on=1`, unload at once (`--allow-bios --unload-only`): all modules out in 41 s; nodes ended in BIOS, as the review predicted
+- reload with node 1 in BIOS (`--allow-bios`), then reset + boot of node 1: pass
+- host reboot with the stack loaded (light `.shutdown`): pass, 5 times
+- reload with a node OS running: not tried (expected unsafe)
+
+The probe reset wiped the engine's EEPROM tuning (disk read 742 -> 463 MB/s);
+`plx_pci.c` now carries those registers across the reset (737 MB/s after).

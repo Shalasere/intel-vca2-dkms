@@ -97,3 +97,56 @@ such commands); replacing vcactl/vcactld outright; dropping Intel's images.
 
 Review reports (session scratchpad, not durable):
 `/tmp/claude-0/-root/27941c87-44eb-4e68-a425-22092f0ea38f/scratchpad/{round1,round2,mediation}.md`
+
+## Status and close-out (2026-12-08)
+
+Stages 0-5 are done, deployed on compono and tested on the card. Branch
+`engine-reads`, local only.
+
+| Stage | State | Evidence |
+|---|---|---|
+| 0 baseline, safety | done | `tools/vca-smoke.sh`, thermal guard installed |
+| 1 Debian 13 node | done | `debian13-node-r2.vcad` boots on nodes 0, 1, 2; h264_vaapi bitrate mode works with `i915.enable_guc=2` |
+| 2 DMA safety | done | timeout -> quarantine -> clean failure seen for real; hung engine recovered by reset + reload |
+| 3 block backend | done | 1 GiB verify, read ~740 MB/s; backing-file write error reaches the node as an I/O error |
+| 4 reloadable teardown | done | reload with nodes off / in BIOS, per-endpoint unbind, reload during a button hold, `boot_power_on=1` then unload at once: all clean |
+| 5 management layer | done | `vcactld.service`, `vca-node@N`, settle at boot, one-node rule, thermal hand-off, failed-start and timeout cleanup |
+| 6 review gate | held, below | |
+| 7 core consolidation | not started, not recommended | |
+| 8 NTB networking | not started, not recommended | |
+
+### Stage 6 gate
+
+- **Stage 7 (consolidate the forked virtio/vringh core):** no. It changes no
+  behaviour, the review found deleting the fork not worth it on its own, and
+  it would touch the wire format that Intel's node image depends on.
+- **Stage 8 (standard NTB networking):** no. Debian's kernel has `CONFIG_NTB`
+  and `CONFIG_PLX_DMA` unset, there is no upstream PLX NT driver, the boot
+  protocol uses all eight scratchpads, and the current path already gives
+  ~9.6 / 5.3 Gbit/s. It would be a new driver, not an improvement to this one.
+
+Either can be reopened; nothing done so far blocks them.
+
+### Known and left
+
+- Root cause of the lost CPU read completions on this board: unknown, worked
+  around by the access layer. Investigation parked at the owner's request.
+- Node 0 intermittent boot stalls seen early on: cause unknown, not seen in
+  the last ~15 boots.
+- `vca_csm` ioctl vs. remove race (audit F11 / review item 3): needs a
+  per-device rundown; only reachable by unbinding with the device file open.
+- `plx_card_reset` takes its sibling `node` without a reference (review item
+  4); narrow window during rmmod with a reset thread live.
+- Reload with a node OS running: not tried, expected unsafe (disks vanish
+  under the node). `vca-reload.sh` refuses it.
+- Completion-ring backlog (ring full): unit-tested only
+  (`tools/tests/vcablk_batch_test.c`), not forced on hardware.
+- Intel's `WARN_ONCE("SYNC not fully implemented for ASYNC DMA")` fires on the
+  first flush from a Debian node; the flush is still executed.
+- Auto power-on after AC loss: BIOS option set and verified by readback, not
+  by pulling the plug.
+
+### Decisions still the owner's
+
+Publishing the branch, default node OS in `/etc/vca/nodeN.conf` (currently the
+Intel images), pinning compono's address.
