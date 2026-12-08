@@ -85,12 +85,34 @@ plx_alloc_dma(struct pci_dev *pdev, void __iomem *iobase)
 	return d;
 }
 
+/*
+ * The engine keeps state across a driver unload/reload that rewriting the
+ * descriptor ring registers does not clear: after a reload it fetched
+ * descriptors from the previous ring's address (IOMMU fault, first copy
+ * timed out), and a hung engine stayed hung. A function-level reset at probe
+ * clears both; it recovered hung engines without rebooting the host.
+ */
+static bool probe_reset = true;
+module_param(probe_reset, bool, 0444);
+MODULE_PARM_DESC(probe_reset,
+	"Function-level reset the DMA engine when the driver binds (default 1)");
+
 static int
 plxv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *pdev_id)
 {
 	int rc;
 	struct plx_dma_device *dma_dev;
 	void __iomem * const *iomap;
+
+	if (probe_reset) {
+		/* probe runs with the device lock held */
+		rc = pci_reset_function_locked(pdev);
+		if (rc)
+			dev_warn(&pdev->dev,
+				 "function reset not done (%d), engine state may be stale\n", rc);
+		else
+			dev_info(&pdev->dev, "DMA engine function reset done\n");
+	}
 
 	rc = pcim_enable_device(pdev);
 	if (rc)
