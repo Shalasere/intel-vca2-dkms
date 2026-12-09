@@ -243,6 +243,7 @@ int plx_remote_read(struct plx_device *xdev, const void __iomem *va,
 	int err = 0;
 
 	if (!xdev->remote_buf) {
+		plx_rid_lut_fix_slot0(xdev);
 		memcpy_fromio(dst, va, len);
 		return 0;
 	}
@@ -261,14 +262,20 @@ int plx_remote_read(struct plx_device *xdev, const void __iomem *va,
 		memset(dst, 0, len);
 		return -ENODEV;
 	}
-	if (xdev->remote_mode == PLX_REMOTE_UNKNOWN)
+	if (xdev->remote_mode == PLX_REMOTE_UNKNOWN) {
+		/* the EEPROM reload at node power-up re-enables entry 0 */
+		plx_rid_lut_fix_slot0(xdev);
 		err = plx_remote_self_test(xdev, va);
+	}
 	if (!err && xdev->remote_mode == PLX_REMOTE_DMA)
 		err = plx_remote_read_dma(xdev, va, dst, len);
 	mutex_unlock(&xdev->remote_lock);
 
-	if (!err && xdev->remote_mode == PLX_REMOTE_CPU)
+	if (!err && xdev->remote_mode == PLX_REMOTE_CPU) {
+		/* a node reset since the last read may have set entry 0 again */
+		plx_rid_lut_fix_slot0(xdev);
 		memcpy_fromio(dst, va, len);
+	}
 	if (err) {
 		/* engine failures were logged once, unconditionally */
 		dev_dbg_ratelimited(&xdev->pdev->dev,

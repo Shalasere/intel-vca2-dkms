@@ -129,8 +129,8 @@ Either can be reopened; nothing done so far blocks them.
 
 ### Known and left
 
-- Root cause of the lost CPU read completions on this board: unknown, worked
-  around by the access layer. Investigation parked at the owner's request.
+- Root cause of the lost CPU read completions on this board: **found and
+  fixed 2026-12-09**, see "CPU read root cause" below.
 - Node 0 intermittent boot stalls seen early on: cause unknown, not seen in
   the last ~15 boots.
 - `vca_csm` ioctl vs. remove race (audit F11 / review item 3): needs a
@@ -150,3 +150,35 @@ Either can be reopened; nothing done so far blocks them.
 
 Publishing the branch, default node OS in `/etc/vca/nodeN.conf` (currently the
 Intel images), pinning compono's address.
+
+### CPU read root cause (2026-12-09)
+
+The card's EEPROM (read out with `vca-debug/eepdump`, stock Intel release 2.11
+image) enables entry 0 of the NT virtual-side requester ID table for 00:00.
+The driver writes its own entries for the root complex and root port to
+entries 16 and 17. This board's CPU requests carry requester ID 00:00, so they
+match entry 0 first. The bridge then sends the request to the node with
+requester ID `<NT link bus>:<entry index>.<function>`, which for entry 0 and
+function 0 is the NT link endpoint's own address (the node's IOMMU log shows
+`Request device [01:00.0]`). The completion comes back to that address and is
+dropped on the link side (Advisory Non-Fatal, nothing in the uncorrectable
+status), so the host read times out after 48 ms and returns all ones. Writes
+need no completion and the DMA engine matches entry 18, which is why both
+always worked.
+
+Measured with node 0 in BIOS: host entry in slot 0 -> `ffffffff` after 48 ms;
+the same entry in slot 1 or 2 only -> correct data at once.
+
+Fix: `plx_rid_lut_fix_slot0()` disables entry 0 when it duplicates a driver
+entry. The switch re-applies its EEPROM records when a node powers up or
+resets, so the fix runs at probe, before the read self-test and before each
+CPU read of peer memory (one local register read when there is nothing to
+do). `rid_lut_skip_slot0=0` turns it off.
+
+Result on compono: the self-test now selects CPU reads on all three nodes, and
+a node warm reboot is handled (entry 0 is disabled again). Disk reads are
+slower with CPU reads than with the engine (about 260 against 475 MB/s, 1 GiB
+direct read, node 0), because the ring is read word by word across the bridge,
+so compono sets `remote_read=dma` in `/etc/modprobe.d/vca2-power.conf`. The
+engine path is now a choice, not a workaround.
+

@@ -262,6 +262,7 @@ enum plx_eep_retval plx_update_eeprom(struct plx_device *xdev,
 void plx_set_dp_addr(struct plx_device *xdev, u64 dp_addr);
 u64 plx_get_dp_addr(struct plx_device *xdev);
 u32 plx_get_eeprom_crc(struct plx_device *xdev);
+void plx_rid_lut_fix_slot0(struct plx_device *xdev);
 u32 plx_read_straps(struct plx_device *xdev);
 void plx_clear_dma_mapped_mem(struct plx_device * xdev,
 	__u64 * dma_addr, __u32 * size, u64 * virt_addr);

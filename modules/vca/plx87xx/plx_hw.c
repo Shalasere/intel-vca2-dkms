@@ -197,6 +197,72 @@ plx_program_rid_lut_dma(struct plx_device *xdev, struct pci_dev *pdev)
 }
 
 /*
+ * The EEPROM enables entry 0 of the NT virtual-side requester ID table for
+ * 00:00, and the entries written by plx_program_rid_lut() go to entries 16
+ * and 17. A request that matches entry 0 crosses the bridge with requester
+ * ID <NT link bus>:00.<fn>, where the device number is the entry index. For
+ * a CPU request (function 0) that is the NT link endpoint's own address, and
+ * the completion is dropped on the link side: writes arrive, reads time out
+ * and return all ones. Hosts whose CPU requests carry 00:00 (seen on a
+ * Coffee Lake desktop board) match entry 0 first, so disable it when it only
+ * duplicates an entry programmed here.
+ */
+static bool rid_lut_skip_slot0 = true;
+module_param(rid_lut_skip_slot0, bool, 0444);
+MODULE_PARM_DESC(rid_lut_skip_slot0,
+	"Disable requester ID table entry 0 when it duplicates a driver entry (default 1)");
+
+#define PLX_RID_LUT_VIRTUAL_FIRST_FROM_DRV	0x20	/* DB4h - D94h */
+#define PLX_RID_LUT_ENTRY_ENABLE		0x1
+#define PLX_RID_LUT_ENTRY_ID_MASK		0xfff8	/* bus [15:8], device [7:3] */
+
+/*
+ * plx_rid_lut_fix_slot0 - disable requester ID table entry 0 if it duplicates
+ * an entry written by plx_program_rid_lut().
+ *
+ * The switch reloads its EEPROM records when a node powers up or resets,
+ * which sets entry 0 again, so this is called before reads of peer memory
+ * and not only at probe. It costs one local register read when there is
+ * nothing to do.
+ */
+void plx_rid_lut_fix_slot0(struct plx_device *xdev)
+{
+	u32 drv_offset, slot0_offset, val, drv_val;
+	u16 slot0;
+
+	if (!rid_lut_skip_slot0 || xdev->link_side)
+		return;
+
+	drv_offset = xdev->port_id ? PLX_NT1_RID_LUT_VIRTUAL_OFFSET :
+				     PLX_NT0_RID_LUT_VIRTUAL_OFFSET;
+	slot0_offset = drv_offset - PLX_RID_LUT_VIRTUAL_FIRST_FROM_DRV;
+	val = plx_mmio_read(&xdev->mmio, slot0_offset);
+	slot0 = val & 0xffff;
+	if (val == 0xffffffff || !(slot0 & PLX_RID_LUT_ENTRY_ENABLE))
+		return;
+
+	drv_val = plx_mmio_read(&xdev->mmio, drv_offset);
+	if (drv_val == 0xffffffff)
+		return;
+	if (!((drv_val & PLX_RID_LUT_ENTRY_ENABLE) &&
+	      (slot0 & PLX_RID_LUT_ENTRY_ID_MASK) ==
+			(drv_val & PLX_RID_LUT_ENTRY_ID_MASK)) &&
+	    !(((drv_val >> 16) & PLX_RID_LUT_ENTRY_ENABLE) &&
+	      (slot0 & PLX_RID_LUT_ENTRY_ID_MASK) ==
+			((drv_val >> 16) & PLX_RID_LUT_ENTRY_ID_MASK))) {
+		dev_warn_ratelimited(&xdev->pdev->dev,
+			"requester ID table entry 0 (0x%04x) is enabled and not covered by a driver entry, leaving it\n",
+			slot0);
+		return;
+	}
+	plx_mmio_write(&xdev->mmio, val & ~PLX_RID_LUT_ENTRY_ENABLE,
+		       slot0_offset);
+	dev_info_ratelimited(&xdev->pdev->dev,
+		"requester ID table entry 0 (%02x:%02x) disabled, same ID is in entry 16/17\n",
+		slot0 >> 8, (slot0 >> 3) & 0x1f);
+}
+
+/*
  * plx_program_rid_lut - program RID LUT
  *
  * @xdev: pointer to plx_device instance
@@ -237,6 +303,7 @@ plx_program_rid_lut(struct plx_device *xdev, struct pci_dev *pdev)
 		plx_mmio_write(&xdev->mmio, rid_lut, link_rid_offset);
 	} else {
 		plx_mmio_write(&xdev->mmio, rid_lut, virtual_rid_offset);
+		plx_rid_lut_fix_slot0(xdev);
 	}
 	return 0;
 }
