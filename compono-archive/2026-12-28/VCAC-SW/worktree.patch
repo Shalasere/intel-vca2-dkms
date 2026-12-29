@@ -1,0 +1,45 @@
+diff --git a/apps/CMakeLists.txt b/apps/CMakeLists.txt
+index 8c9a140..8f17e76 100644
+--- a/apps/CMakeLists.txt
++++ b/apps/CMakeLists.txt
+@@ -92,6 +92,7 @@ if("x_${OS}" STREQUAL "x_CENTOS")
+ 	#set(Boost_USE_MULTITHREADED ON)	# CentOS: boots MT-safe library in libboost-thread-dev is boost-thread-mt.*
+ elseif("x_${OS}" STREQUAL "x_UBUNTU" OR "x_${OS}" STREQUAL "x_DEBIAN")
+ 	set(Boost_USE_MULTITHREADED OFF)	# Ubuntu: the -mt suffix has been removed. The installed libboost-thread-dev libraries are MT-safe
++	set(Boost_USE_STATIC_RUNTIME OFF)	# Debian/Ubuntu ship static Boost built against the shared C++ runtime only
+ endif()
+ unset(Boost_INCLUDE_DIRS CACHE)		# unnecessary?
+ unset(Boost_LIBRARY_DIRS CACHE)		# unnecessary?
+diff --git a/apps/src/helper_funcs.h b/apps/src/helper_funcs.h
+index e35b7aa..56e3faa 100644
+--- a/apps/src/helper_funcs.h
++++ b/apps/src/helper_funcs.h
+@@ -102,10 +102,13 @@ enum unix_ownership_kind {
+ 	GROUP
+ };
+ 
++/* Bounded copy that always NUL-terminates (same semantics as before, but
++ * without the strncpy pattern gcc >= 8 flags with -Wstringop-truncation). */
+ #define STRCPY_S(dest, src, size) \
+ 	do { \
+-		strncpy(dest, src, size-1); \
+-		(dest)[(size) - 1] = '\0'; \
++		size_t _strcpy_s_n = strnlen((src), (size) - 1); \
++		memcpy((dest), (src), _strcpy_s_n); \
++		(dest)[_strcpy_s_n] = '\0'; \
+ 	} while(0)
+ 
+ #define _STR(s) #s
+diff --git a/kbuild.sh b/kbuild.sh
+index aa82afe..34ce97e 100755
+--- a/kbuild.sh
++++ b/kbuild.sh
+@@ -1,7 +1,7 @@
+ #!/bin/sh
+ # Build the VCA host modules out of tree against a given kernel's headers.
+ # usage: ./kbuild.sh [kernel-release] [extra make args]   (default: running kernel)
+-K=${1:-$(uname -r)}; shift 2>/dev/null
++K=${1:-$(uname -r)}; [ $# -gt 0 ] && shift
+ cd "$(dirname "$0")/modules" || exit 1
+ make -k -j"$(nproc)" VCA_CARD_ARCH=l1om KERNWARNFLAGS= \
+      KERNEL_SRC=/lib/modules/$K/build KERNEL_VERSION=$K KERNELRELEASE=$K "$@"

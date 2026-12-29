@@ -1,0 +1,100 @@
+{
+  "date": "2026-12-28",
+  "github_account": "Shalasere",
+  "source_host": "compono",
+  "branches": [
+    {
+      "repository": "intel-vca2-dkms",
+      "branch": "engine-reads",
+      "compono_commit": "0bcdfa9a86825ec240d0cf41710ccf784ce50ad4",
+      "github_commit": "493b8234a508f7ffda47b519c619090ac6283d2b",
+      "tree": "2be3051a200e99b9de3430fef75f31f15376ed03",
+      "content_identical": true
+    },
+    {
+      "repository": "intel-vca2-dkms",
+      "branch": "integration",
+      "compono_commit": "779d51033c1757616ebcb422fdd3fd00d5e8e70c",
+      "github_commit": "6940a75b8e86f8451a22f9a2314976951139f255",
+      "tree": "de2d631036c18b84b3df29d388e949ff8b8afdad",
+      "content_identical": true
+    },
+    {
+      "repository": "intel-vca2-dkms",
+      "branch": "main",
+      "compono_commit": "edb3e5159dc3e27d76665a889eebd0effa01f2b9",
+      "github_commit": "44f4e8ee96ab727a9d4441464c8ad56a180a04d9",
+      "tree": "ae1c4cd193a14e4c7f3f5e0fdb7bf399fdfe5e40",
+      "content_identical": true
+    },
+    {
+      "repository": "intel-vca2-dkms",
+      "branch": "stage2a-dma-safety",
+      "compono_commit": "9b70541b0229d6c54e4f48e2c37ca0032439e1a2",
+      "github_commit": "3d9c14d98a294857ea8b3a2c8d6ab473b9670bba",
+      "tree": "648eb0321ff903dca5e98c7846eb2831dede89da",
+      "content_identical": true
+    },
+    {
+      "repository": "intel-vca2-dkms",
+      "branch": "stage3-block-backend",
+      "compono_commit": "5ec3ba7a8902e510229950058ed993c4b0f8dba9",
+      "github_commit": "1e5e27e07dace11c22ae79304261938ade7b17d8",
+      "tree": "0692ddee8dc93d8e7da4a1208e1c41ba59b9c197",
+      "content_identical": true
+    },
+    {
+      "repository": "intel-vca2-dkms",
+      "branch": "stage4-teardown",
+      "compono_commit": "d4d38bd1ec5ef43d65596db85029699f2c5f1068",
+      "github_commit": "568732be4a74a097510f273ed15c82add1544ec5",
+      "tree": "d9119e462762f0fb525d281968fdc4f784588304",
+      "content_identical": true
+    },
+    {
+      "repository": "VCAC-SW-port",
+      "branch": "master",
+      "compono_commit": "d1ac0e0adac548297ed081ddcf3b6e4b270e40dd",
+      "github_commit": "ae5074eabb69e11aabd591d2c2682eca7b37b3be",
+      "tree": "f28e667881b200ab1a975ce1eed763241435e6e9",
+      "content_identical": true
+    },
+    {
+      "repository": "VCAC-SW-port",
+      "branch": "port-6.12",
+      "compono_commit": "eb07040999cea360b5971dd7054f4b1c34aa13c7",
+      "github_commit": "aceb03d19101aaf4b512b25292ec57a461c4f2eb",
+      "tree": "8a4b3cffde1a6458f2e7298f689e2cce7df0c75c",
+      "content_identical": true
+    }
+  ],
+  "unique_source_files": [
+    {
+      "path": "src/vca-debug/dmapeek/dmapeek.c",
+      "sha256": "cb685183d69504484837e1c85680ad2e4d8738a0ad2d392a5df88eea67292056"
+    }
+  ],
+  "other_checkouts": [
+    {
+      "path": "src/VCAC-SW",
+      "source_branch": "port-6.12-explorare",
+      "source_base": "c447643bb1c96461ce8b8bfcfa18cd7bcd8930e4",
+      "github_repository": "Shalasere/VCAC-SW-port",
+      "equivalent_github_base": "51e85e052618b7000f4afc26beac42aca4a9bb80",
+      "changed_files": [
+        "apps/CMakeLists.txt",
+        "apps/src/helper_funcs.h",
+        "kbuild.sh"
+      ],
+      "patch": "VCAC-SW/worktree.patch"
+    }
+  ],
+  "omitted": [
+    "generated node disk images",
+    "Intel reference images",
+    "vendor tool archives",
+    "SSH private keys",
+    "generated kernel build outputs"
+  ],
+  "tools_and_notes": "All source/debug files, session notes, handoff prompt and node-image notes/logs match Shalasere/vca2-tools at cc0d6735b9b893081d3b2950b4797dc32adbd9ae"
+}
