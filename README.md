@@ -1,5 +1,20 @@
 # Intel VCA2 DKMS host stack
 
+## VCA2 bring-up and driver development
+
+The `engine-reads` branch contains the hardware bring-up and host-stack development work for Intel VCA2 (VCA1585LMV), based on [chainsx/intel-vca2-dkms](https://github.com/chainsx/intel-vca2-dkms) and Intel's VCA 2.3.26 sources.
+
+The work includes DMA-engine-backed peer-memory reads, the requester-ID LUT slot-zero fix for CPU reads, block-backend and teardown fixes, node service units, and Debian node-image build tooling. Recorded hardware validation used a Debian 13 / Linux 6.12 host; all three VCA2 nodes booted Debian images and exercised VAAPI H.264 encoding. This does not imply hardware validation on every kernel version listed in the upstream packaging notes below.
+
+Start with [REWRITE_PLAN.md](REWRITE_PLAN.md), [VALIDATION.md](VALIDATION.md), [teardown changes and test results](docs/TEARDOWN_CHANGES.md), and [node service units](docs/NODE_UNITS.md). This is development software; review the documented limitations and thermal requirements before operating a card.
+
+Related work:
+
+- [VCAC-SW-port](https://github.com/Shalasere/VCAC-SW-port): the earlier modern-kernel forward port.
+- [vca2-tools](https://github.com/Shalasere/vca2-tools): debug tools, engineering notes, and image-build logs.
+
+## Upstream packaging overview
+
 This Debian source tree repackages Intel VCA 2.3.26 host software for Ubuntu 24.04 with local compatibility fixes. It supports the Ubuntu 24.04 GA kernel line (Linux 6.8), the HWE 6.17 line, and Linux 7.x kernels.
 
 It builds three binary packages:
