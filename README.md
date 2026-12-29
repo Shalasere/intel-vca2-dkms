@@ -6,7 +6,7 @@ The `engine-reads` branch contains the hardware bring-up and host-stack developm
 
 The work includes DMA-engine-backed peer-memory reads, the requester-ID LUT slot-zero fix for CPU reads, block-backend and teardown fixes, node service units, and Debian node-image build tooling. Recorded hardware validation used a Debian 13 / Linux 6.12 host; all three VCA2 nodes booted Debian images and exercised VAAPI H.264 encoding. This does not imply hardware validation on every kernel version listed in the upstream packaging notes below.
 
-Start with [REWRITE_PLAN.md](REWRITE_PLAN.md), [VALIDATION.md](VALIDATION.md), [teardown changes and test results](docs/TEARDOWN_CHANGES.md), and [node service units](docs/NODE_UNITS.md). This is development software; review the documented limitations and thermal requirements before operating a card.
+For a step-by-step installation and first boot, start with the [hardware bring-up guide](docs/HARDWARE_BRINGUP.md). For development history, see [REWRITE_PLAN.md](REWRITE_PLAN.md), [VALIDATION.md](VALIDATION.md), [teardown changes and test results](docs/TEARDOWN_CHANGES.md), and [node service units](docs/NODE_UNITS.md). This is development software; review the documented limitations and thermal requirements before operating a card.
 
 Related work:
 

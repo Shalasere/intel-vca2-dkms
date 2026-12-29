@@ -1,5 +1,8 @@
 # VCA2 node units (stage 5)
 
+For installation from a fresh host through image creation and first boot, see
+the [hardware bring-up guide](HARDWARE_BRINGUP.md).
+
 One systemd template unit per card-0 node: `vca-node@0`, `vca-node@1`,
 `vca-node@2`. The unit is a thin wrapper; the logic is in
 `/usr/local/sbin/vca-node.sh start|stop|status N`, which uses `vcactl` with the
@@ -22,8 +25,9 @@ Installs `vca-node.sh`, `vca-thermal.sh`, `vca-reload.sh`, `vca-smoke.sh` to
 - `/etc/vca/vca.conf`: `VCA_MAX_ACTIVE` (default 1), `SSH_KEY` (root key for
   the nodes, used for a clean `poweroff`), `BOOT_TIMEOUT` (default 90 s).
 - `/etc/vca/nodeN.conf`: `IMAGE=` (the `.vcad` file) and `MODE=RW` or `RO`.
-  For Debian 13 on node 1 set
-  `IMAGE=/home/shalasere/vca-images/persistent/debian13-node1.vcad`.
+  For example, set node 1 to
+  `IMAGE=/var/lib/vca/images/debian13-node1.vcad`. Use a separate writable
+  image per node and replace the development-machine paths in the examples.
 
 ## Use
 
@@ -32,10 +36,10 @@ Installs `vca-node.sh`, `vca-thermal.sh`, `vca-reload.sh`, `vca-smoke.sh` to
     vca-node.sh status 1           # the card's real state (exit 0 up, 3 off, 4 other)
     journalctl -u vca-node@1
 
-`vcactld` must be running (it is not a systemd unit here; `vca-reload.sh`
-starts it). Start takes 15-30 s once the node is in BIOS, up to about 1 min
-from power-off. A failed start powers the node off and closes `vcablk0`
-before returning. Start on a running node and stop on an off node succeed.
+`vcactld` must be running; install and use `vcactld.service` as described
+below. A recorded cold start took about 115 s, including about 86 s in node
+firmware; timing varies with image and firmware. A failed start powers the
+node off and closes `vcablk0` before returning. Start on a running node and stop on an off node succeed.
 Nodes that are off read `power_off`, or `bios_down` with the link down when
 plx87xx is loaded with `boot_power_on=0`; both count as off.
 
@@ -60,16 +64,15 @@ Starts and stops are serialised by a lock (`/run/vca-node.lock`).
 - `vca-reload.sh` refuses to unload while any `vca-node@` unit is active,
   activating or deactivating: `systemctl stop 'vca-node@*'` first.
 
-## Untested
+## Hardware validation and remaining limits
 
-Written without hardware access. Not yet run on compono: everything above,
-in particular the ssh `poweroff` path (which card state the node reports
-after an OS poweroff is assumed to be `power_off` or `bios_down`/link down;
-otherwise `pwrbtn-long` finishes it), the timeout clean-up (`KillMode=mixed`
-then the script's TERM trap), the thermal-guard hand-off, and host shutdown
-ordering (`vcactld` is started from a shell, not a unit, so at host shutdown
-it may be killed before the units stop and `vcactl` then cannot reach the
-card: stop the nodes before rebooting the host).
+The December 8, 2026 session records report successful node start/stop,
+failed-start and timeout cleanup, thermal-guard hand-off, and host reboots.
+See [the development status](../REWRITE_PLAN.md) and
+[teardown hardware results](TEARDOWN_CHANGES.md#10-hardware-results-2026-12-08-compono-kernel-612121).
+This supersedes the original pre-hardware-test notes. Reloading while a node
+OS is running remains unsafe and is refused. Explicitly stop the node units
+and verify the nodes are off before host maintenance or reboot.
 
 ## vcactld as a service
 
